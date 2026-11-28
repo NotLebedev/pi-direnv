@@ -30,8 +30,9 @@ import { createBashTool, createLocalBashOperations } from "@earendil-works/pi-co
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, readdirSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import { basename, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -70,6 +71,13 @@ const ENV_ALLOWLIST = [
 
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
 
+/**
+ * Env var this extension injects into every spawned command. Lets scripts
+ * detect the dev shell env, and lets the extension self-check that the bash
+ * tool really applies it.
+ */
+const SENTINEL_VAR = "PI_DIRENV";
+
 // ---------------------------------------------------------------------------
 // State (scoped to the current session; extensions are re-instantiated on
 // /reload, /new, /resume, so module-level state is fine)
@@ -86,6 +94,9 @@ let varCount = 0;
 let toolsRegistered = false;
 let watchers: FSWatcher[] = [];
 let staleNotifyShown = false;
+/** Non-null when another extension owns the bash tool, which silently disables all env injection. */
+let bashOwner: string | null = null;
+let ownerNotifyShown = false;
 /** Resolves once the initial session load attempt has finished (success or not). */
 let initialLoadDone: Promise<unknown> = Promise.resolve();
 /** Serializes direnv exports so concurrent reloads cannot interleave. */
@@ -324,7 +335,87 @@ function updateStatus(ctx: ExtensionContext, extra?: string) {
 			text = `direnv: error — ${lastError.slice(0, 60)}`;
 			break;
 	}
+	if (bashOwner) text = `${text} — env NOT applied (bash: ${bashOwner})`;
 	ctx.ui.setStatus("direnv", extra ? `${text} ${extra}` : text);
+}
+
+// ---------------------------------------------------------------------------
+// bash tool ownership check
+// ---------------------------------------------------------------------------
+
+/** This extension's own file path, or null when import.meta is unavailable. */
+function ownModulePath(): string | null {
+	try {
+		const url = import.meta.url;
+		if (typeof url !== "string" || !url.startsWith("file:")) return null;
+		return realpathSync(fileURLToPath(url));
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Env injection only works while this extension owns the `bash` tool. pi
+ * resolves same-name extension tools first-registered-wins, so another
+ * extension that also overrides `bash` (e.g. an SSH workspace wrapper)
+ * silently steals it and every command runs without the dev shell.
+ *
+ * Returns a short description of the current owner, or null when the registry
+ * bash is ours (or ownership cannot be verified statically — the
+ * direnv_reload self-check covers that case functionally).
+ */
+function detectBashOwner(pi: ExtensionAPI): string | null {
+	try {
+		const tools = (pi.getAllTools?.() ?? []) as Array<{
+			name: string;
+			sourceInfo?: { path?: string; source?: string };
+		}>;
+		const bash = tools.find((t) => t.name === "bash");
+		if (!bash) return "no bash tool";
+		const ownerPath = bash.sourceInfo?.path ?? "";
+		if (ownerPath.startsWith("builtin:")) return "built-in bash";
+		const own = ownModulePath();
+		if (!own) return null; // cannot verify statically
+		let registered: string;
+		try {
+			registered = realpathSync(ownerPath);
+		} catch {
+			registered = ownerPath;
+		}
+		if (registered === own) return null;
+		return bash.sourceInfo?.source ?? ownerPath;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Verifies end-to-end that the bash tool the agent uses actually carries the
+ * dev shell env: runs `printenv PI_DIRENV` through the registry's bash and
+ * checks for the sentinel. Returns the owning extension on failure, null on
+ * success.
+ */
+async function selfCheckBashEnv(
+	ctx: { tools?: ReadonlyArray<{ name: string; execute: Function }> },
+	pi: ExtensionAPI,
+	signal?: AbortSignal,
+): Promise<string | null> {
+	try {
+		const registryBash = (ctx.tools ?? []).find((t) => t.name === "bash");
+		if (!registryBash) return "no bash tool";
+		const out = (await registryBash.execute(
+			`direnv-selfcheck-${Date.now()}`,
+			{ command: `printenv ${SENTINEL_VAR}` },
+			signal,
+			undefined,
+			undefined,
+		)) as { content?: Array<{ text?: string }> } | undefined;
+		const text = (out?.content ?? []).map((c) => c?.text ?? "").join("");
+		if (text.trim() === "1") return null;
+		return detectBashOwner(pi) ?? "unknown";
+	} catch {
+		return null; // self-check itself failed — do not warn
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +505,10 @@ async function loadDirenv(
 			newOverlay[key] = value;
 		}
 	}
+
+	// Sentinel so spawned commands (and the reload self-check) can verify
+	// the dev shell env is really applied.
+	newOverlay[SENTINEL_VAR] = "1";
 
 	const { added, changed, removed } = diffEnv(oldOverlay, newOverlay);
 	const pathDiff = diffPaths(oldPath, newOverlay.PATH);
@@ -581,6 +676,7 @@ export default function (pi: ExtensionAPI) {
 				variables_removed: Type.Array(Type.String()),
 				path_added: Type.Array(Type.String()),
 				new_commands: Type.Array(Type.String()),
+				env_applied: Type.Optional(Type.Boolean()),
 			}),
 			async execute(_toolCallId, _params, signal, onUpdate, ctx) {
 				// Stream direnv/nix progress lines as partial results.
@@ -602,8 +698,29 @@ export default function (pi: ExtensionAPI) {
 							pendingLine = line;
 						},
 					});
+
+					// Self-check: another extension that also overrides bash (e.g. an
+					// SSH workspace wrapper) silently disables all env injection (see
+					// README, Compatibility). Verify the env really reaches bash and
+					// report loudly if not.
+					let envWarning = "";
+					let envApplied: boolean | undefined = undefined;
+					if (result.status === "loaded") {
+						const owner = await selfCheckBashEnv(ctx, pi, signal);
+						bashOwner = owner;
+						if (owner) {
+							envApplied = false;
+							envWarning =
+								`\nWARNING: the dev shell env is NOT reaching the bash tool (bash is owned by ${owner}). ` +
+								"Another extension that also overrides bash has disabled env injection — remove it or load this extension first (see README, Compatibility).";
+						} else {
+							envApplied = true;
+						}
+						updateStatus(ctx);
+					}
+
 					return {
-						content: [{ type: "text", text: result.summary }],
+						content: [{ type: "text", text: result.summary + envWarning }],
 						structuredContent: {
 							status: result.status,
 							variables_added: result.variablesAdded,
@@ -611,6 +728,7 @@ export default function (pi: ExtensionAPI) {
 							variables_removed: result.variablesRemoved,
 							path_added: result.pathAdded,
 							new_commands: result.newCommands,
+							...(envApplied !== undefined ? { env_applied: envApplied } : {}),
 						},
 						isError: result.status === "error",
 						details: { status: result.status },
@@ -654,6 +772,25 @@ export default function (pi: ExtensionAPI) {
 			}
 			return result;
 		});
+
+		// Detect another extension stealing the bash tool override: that
+		// silently disables all env injection (see README, Compatibility).
+		initialLoadDone
+			.then(() => {
+				const owner = detectBashOwner(pi);
+				bashOwner = owner;
+				updateStatus(ctx);
+				if (owner && !ownerNotifyShown) {
+					ownerNotifyShown = true;
+					notify(
+						ctx,
+						`direnv: the bash tool is owned by ${owner}, not this extension — the dev shell env is NOT applied to bash commands. ` +
+							"Remove the conflicting extension (or make sure this extension loads first).",
+						"warning",
+					);
+				}
+			})
+			.catch(() => undefined);
 	});
 
 	pi.on("session_shutdown", async () => {

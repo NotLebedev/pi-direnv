@@ -13,6 +13,8 @@ changes**.
    started), and overrides the built-in `bash` tool with an identical one whose
    `spawnHook` merges the direnv variables (including `PATH`) into every
    spawned command. `DIRENV_*` bookkeeping variables are filtered out.
+   Every injected environment also sets `PI_DIRENV=1`, so scripts can detect
+   it and the extension can self-verify its injection (see Compatibility).
 2. **`direnv_reload` tool** — The agent calls this after editing `flake.nix`,
    `flake.lock`, `devshell.toml`, or `.envrc`. It re-runs `direnv export json`
    (nix rebuilds the dev shell if the flake changed — progress lines are
@@ -99,6 +101,35 @@ The bash tool now runs with this environment.
 ```
 
 `cowsay` is now callable through the bash tool — no restart of pi needed.
+
+## Compatibility
+
+**Incompatible with any other extension that also overrides the `bash` tool**
+(e.g. `pi-ssh` and similar SSH workspace/remote-execution wrappers).
+
+Everything this extension does is delivered through its `bash` tool override.
+pi merges same-name extension tools **first-registered-wins, silently** — if
+another extension registers a `bash` tool first, that extension's tool runs
+instead, and the dev shell environment will **not** be applied to any bash
+command. This failure mode is invisible: pi itself was often started from a
+direnv-activated shell, so commands still *appear* to work (they inherit pi's
+own environment) while freshly reloaded packages and variables never show up.
+
+The extension defends against this in two ways:
+
+- **Startup check** — after the initial load it compares the registry's
+  `bash` tool identity against its own. If another extension owns it, you get
+  a warning notification and the status footer shows
+  `direnv: N vars — env NOT applied (bash: <owner>)`.
+- **`direnv_reload` self-check** — every successful reload runs
+  `printenv PI_DIRENV` through the *actual* bash tool the agent uses and
+  verifies the sentinel comes back. If not, the reload result carries a loud
+  `WARNING: the dev shell env is NOT reaching the bash tool…` line (and
+  `env_applied: false` in the structured result), so the agent knows the
+  packages it just "reloaded" are still unusable.
+
+If you see either warning, remove the conflicting extension (or make sure
+this extension loads before it) and run `/reload`.
 
 ## Notes
 
