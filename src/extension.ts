@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { SENTINEL_VAR, WATCHED_FILES, type LoadOptions } from "./config.ts";
 import { DirenvEnvironment } from "./environment.ts";
-import { footerText, resultSeverity, statusText } from "./report.ts";
+import { footerText, resultSeverity, startReloadProgress, statusText } from "./report.ts";
 
 function canonicalPath(path: string): string {
 	try {
@@ -173,19 +173,11 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 				env_applied: Type.Optional(Type.Boolean()),
 			}),
 			async execute(_toolCallId, _params, signal, onUpdate, toolCtx) {
-				let pendingLine: string | null = null;
-				const flush = () => {
-					if (!pendingLine) return;
-					onUpdate?.({ content: [{ type: "text", text: pendingLine }], details: {} });
-					pendingLine = null;
-				};
-				const interval = setInterval(flush, 700);
+				const progress = startReloadProgress(onUpdate);
 				try {
 					const result = await reload(toolCtx, {
 						signal,
-						onStderrLine: (line) => {
-							pendingLine = line;
-						},
+						onStderrLine: (line) => progress.update(line),
 					});
 					let envApplied: boolean | undefined;
 					let warning = "";
@@ -214,8 +206,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 						details: { status: result.status },
 					};
 				} finally {
-					clearInterval(interval);
-					flush();
+					progress.stop();
 				}
 			},
 		});

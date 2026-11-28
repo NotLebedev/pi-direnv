@@ -1,4 +1,38 @@
+import type { AgentToolUpdateCallback } from "@earendil-works/pi-coding-agent";
 import { MAX_REPORTED_DIRS, type DirenvState, type LoadResult } from "./config.ts";
+
+const RELOAD_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const RELOAD_UPDATE_INTERVAL_MS = 100;
+
+export function startReloadProgress(onUpdate: AgentToolUpdateCallback<unknown> | undefined) {
+	let latestLine: string | null = null;
+	let frame = 0;
+	const startedAt = Date.now();
+	const showProgress = () => {
+		const spinner = RELOAD_SPINNER_FRAMES[frame++ % RELOAD_SPINNER_FRAMES.length];
+		const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000);
+		const activity = latestLine ?? "Running `direnv export json`…";
+		onUpdate?.({
+			content: [
+				{
+					type: "text",
+					text: `${spinner} Reloading direnv environment… ${elapsedSeconds}s\n${activity}`,
+				},
+			],
+			details: {},
+		});
+	};
+	const interval = setInterval(showProgress, RELOAD_UPDATE_INTERVAL_MS);
+	showProgress();
+	return {
+		update(line: string) {
+			latestLine = line;
+		},
+		stop() {
+			clearInterval(interval);
+		},
+	};
+}
 
 export function buildSummary(result: LoadResult): string {
 	if (result.status === "blocked") {
