@@ -164,12 +164,27 @@ this extension loads before it) and run `/reload`.
 
 ## Development
 
-Requires Node.js 22.19 or newer.
+Requires Node.js 22.19 or newer. With Nix on x86_64/aarch64 Linux or
+Apple Silicon macOS, enter the provided Node.js 22 shell directly:
+
+```bash
+nix develop
+```
+
+Or run `direnv allow` once to enter it automatically through the root `.envrc`.
+Then install dependencies and run the checks:
 
 ```bash
 npm install
 npm test
 npm run typecheck
+```
+
+You can also run the checks without entering the shell:
+
+```bash
+nix develop -c npm test
+nix develop -c npm run typecheck
 ```
 
 The tests use Node's built-in test runner and do not require a Pi session or
