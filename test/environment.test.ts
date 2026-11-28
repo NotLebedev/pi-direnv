@@ -134,6 +134,43 @@ test("reports only commands absent from the previous PATH", async (t) => {
 	assert.deepEqual(result.pathAdded, [newBin]);
 });
 
+test("reload swaps packages and variables in one environment update", async (t) => {
+	const cwd = await makeProject(t);
+	const oldBin = join(cwd, "old-bin");
+	const newBin = join(cwd, "new-bin");
+	await mkdir(oldBin);
+	await mkdir(newBin);
+	await Promise.all([
+		writeFile(join(oldBin, "cowsay"), ""),
+		writeFile(join(newBin, "hello"), ""),
+		writeFile(join(newBin, "jq"), ""),
+	]);
+	const env = new DirenvEnvironment({
+		baseEnv: { PATH: "/usr/bin" },
+		exportRunner: runner([
+			success({ PATH: oldBin, SAMPLE_1: "qwe", SAMPLE_2: "rty" }),
+			success({ PATH: newBin, SAMPLE_2: "updated", SAMPLE_3: "added" }),
+		]),
+	});
+
+	await env.reload(cwd);
+	assert.equal(env.apply({}, cwd).PATH, oldBin);
+	const result = await env.reload(cwd);
+
+	assert.deepEqual(result.variablesAdded, ["SAMPLE_3"]);
+	assert.deepEqual(result.variablesChanged, ["PATH", "SAMPLE_2"]);
+	assert.deepEqual(result.variablesRemoved, ["SAMPLE_1"]);
+	assert.deepEqual(result.pathAdded, [newBin]);
+	assert.deepEqual(result.pathRemoved, [oldBin]);
+	assert.deepEqual(result.newCommands, ["hello", "jq"]);
+	assert.deepEqual(env.apply({ SAMPLE_1: "inherited" }, cwd), {
+		PATH: newBin,
+		SAMPLE_2: "updated",
+		SAMPLE_3: "added",
+		PI_DIRENV: "1",
+	});
+});
+
 test("marks an environment stale when files change during export", async (t) => {
 	const cwd = await makeProject(t);
 	const env = new DirenvEnvironment({
