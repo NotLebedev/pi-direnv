@@ -1,0 +1,284 @@
+import { existsSync } from "node:fs";
+import { readdir } from "node:fs/promises";
+import { resolve } from "node:path";
+import { inflateSync } from "node:zlib";
+import {
+	MAX_REPORTED_COMMANDS,
+	SENTINEL_VAR,
+	type DirenvState,
+	type LoadOptions,
+	type LoadResult,
+	type LoadStatus,
+} from "./config.ts";
+import { runDirenvExport, type ExportOptions, type ExportRaw } from "./process.ts";
+import { buildSummary } from "./report.ts";
+
+const ENV_ALLOWLIST = [
+	"HOME",
+	"USER",
+	"SHELL",
+	"TERM",
+	"LANG",
+	"PATH",
+	"TMPDIR",
+	"XDG_DATA_HOME",
+	"XDG_CONFIG_HOME",
+	"XDG_CACHE_HOME",
+	"NIX_REMOTE",
+	"NIX_SSL_CERT_FILE",
+];
+
+type Env = Record<string, string>;
+type LaunchDiff = { p: Record<string, unknown>; n: Record<string, unknown> };
+type ExportRunner = (cwd: string, env: NodeJS.ProcessEnv, options?: ExportOptions) => Promise<ExportRaw>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** DIRENV_DIFF is urlsafe-base64 of zlib-deflated { p: pristine, n: new } JSON. */
+export function decodeLaunchDiff(raw: string | undefined): LaunchDiff | null {
+	if (!raw) return null;
+	try {
+		const base64 = raw.replace(/-/g, "+").replace(/_/g, "/");
+		const parsed: unknown = JSON.parse(inflateSync(Buffer.from(base64, "base64")).toString("utf8"));
+		if (!isRecord(parsed) || !isRecord(parsed.p) || !isRecord(parsed.n)) return null;
+		return { p: parsed.p, n: parsed.n };
+	} catch {
+		return null;
+	}
+}
+
+function pathEntries(path: string | undefined): string[] {
+	return (path ?? "").split(":").filter(Boolean);
+}
+
+export function scrubbedEnv(baseEnv: NodeJS.ProcessEnv, diff: LaunchDiff | null): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = {};
+	for (const key of ENV_ALLOWLIST) {
+		if (baseEnv[key] !== undefined) env[key] = baseEnv[key];
+	}
+	if (!diff || !env.PATH) return env;
+
+	// Subtract only direnv's launch-time PATH additions, preserving entries added
+	// by wrappers after direnv ran.
+	const pristine = new Set(pathEntries(typeof diff.p.PATH === "string" ? diff.p.PATH : undefined));
+	const launchPath = typeof diff.n.PATH === "string" ? diff.n.PATH : "";
+	const added = new Set(pathEntries(launchPath).filter((dir) => !pristine.has(dir)));
+	env.PATH = pathEntries(env.PATH)
+		.filter((dir) => !added.has(dir))
+		.join(":");
+	return env;
+}
+
+export function diffEnv(oldEnv: Env, newEnv: Env) {
+	const added: string[] = [];
+	const changed: string[] = [];
+	const removed: string[] = [];
+	for (const key of Object.keys(newEnv)) {
+		if (!Object.hasOwn(oldEnv, key)) added.push(key);
+		else if (oldEnv[key] !== newEnv[key]) changed.push(key);
+	}
+	for (const key of Object.keys(oldEnv)) {
+		if (!Object.hasOwn(newEnv, key)) removed.push(key);
+	}
+	return { added: added.sort(), changed: changed.sort(), removed: removed.sort() };
+}
+
+export function diffPaths(oldPath: string | undefined, newPath: string | undefined) {
+	const oldEntries = new Set(pathEntries(oldPath));
+	const newEntries = new Set(pathEntries(newPath));
+	return {
+		added: [...newEntries].filter((dir) => !oldEntries.has(dir)),
+		removed: [...oldEntries].filter((dir) => !newEntries.has(dir)),
+	};
+}
+
+async function commandNames(dirs: string[]): Promise<Set<string>> {
+	const names = new Set<string>();
+	for (const dir of dirs) {
+		try {
+			for (const entry of await readdir(dir)) {
+				if (!entry.startsWith(".")) names.add(entry);
+			}
+		} catch {
+			// PATH may contain missing or unreadable directories.
+		}
+	}
+	return names;
+}
+
+async function discoverNewCommands(oldPath: string | undefined, pathAdded: string[]): Promise<string[]> {
+	if (!pathAdded.length) return [];
+	const [added, existing] = await Promise.all([commandNames(pathAdded), commandNames(pathEntries(oldPath))]);
+	return [...added].filter((name) => !existing.has(name)).sort();
+}
+
+export interface EnvironmentOptions {
+	baseEnv?: NodeJS.ProcessEnv;
+	exportRunner?: ExportRunner;
+}
+
+/** Session-scoped direnv state. A null overlay means no environment was loaded. */
+export class DirenvEnvironment {
+	state: DirenvState = "disabled";
+	lastError = "";
+	loadedCwd: string | null = null;
+
+	private overlay: Env | null = null;
+	private removedKeys = new Set<string>();
+	private launchRestore: Env = {};
+	private changeRevision = 0;
+	private reloadChain: Promise<unknown> = Promise.resolve();
+	private readonly baseEnv: NodeJS.ProcessEnv;
+	private readonly exportRunner: ExportRunner;
+	private readonly launchDiff: LaunchDiff | null;
+
+	constructor(options: EnvironmentOptions = {}) {
+		this.baseEnv = options.baseEnv ?? process.env;
+		this.exportRunner = options.exportRunner ?? runDirenvExport;
+		this.launchDiff = decodeLaunchDiff(this.baseEnv.DIRENV_DIFF);
+	}
+
+	get varCount(): number {
+		return Object.keys(this.overlay ?? {}).length;
+	}
+
+	get active(): boolean {
+		return this.overlay !== null;
+	}
+
+	markStale(): boolean {
+		this.changeRevision++;
+		if (this.state !== "loaded") return false;
+		this.state = "stale";
+		return true;
+	}
+
+	apply(env: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
+		if (!this.overlay || !cwd || !this.loadedCwd || resolve(cwd) !== resolve(this.loadedCwd)) return env;
+		const next = { ...env };
+		for (const key of this.removedKeys) delete next[key];
+		Object.assign(next, this.launchRestore, this.overlay);
+		return next;
+	}
+
+	reload(cwd: string, options: LoadOptions = {}): Promise<LoadResult> {
+		const run = this.reloadChain.then(() => this.load(cwd, options));
+		this.reloadChain = run.catch(() => undefined);
+		return run;
+	}
+
+	private result(status: LoadStatus, extra: Partial<LoadResult> = {}): LoadResult {
+		const result: LoadResult = {
+			status,
+			variablesAdded: [],
+			variablesChanged: [],
+			variablesRemoved: [],
+			pathAdded: [],
+			pathRemoved: [],
+			newCommands: [],
+			commandsTruncated: false,
+			totalVars: this.varCount,
+			firstLoad: this.overlay === null,
+			summary: "",
+			...extra,
+		};
+		result.summary = buildSummary(result);
+		return result;
+	}
+
+	private failure(status: "blocked" | "error", errorMessage: string): LoadResult {
+		this.state = "error";
+		this.lastError = errorMessage;
+		return this.result(status, { errorMessage });
+	}
+
+	private async load(cwd: string, options: LoadOptions): Promise<LoadResult> {
+		if (!existsSync(resolve(cwd, ".envrc"))) {
+			this.state = "disabled";
+			this.lastError = "";
+			this.overlay = null;
+			this.loadedCwd = null;
+			this.removedKeys.clear();
+			this.launchRestore = {};
+			return this.result("disabled");
+		}
+
+		const startRevision = this.changeRevision;
+		const raw = await this.exportRunner(cwd, scrubbedEnv(this.baseEnv, this.launchDiff), options);
+		if (raw.notFound) return this.failure("error", "direnv not found in PATH");
+		if (raw.aborted) return this.failure("error", "direnv export was cancelled");
+		if (raw.timedOut) return this.failure("error", "direnv export timed out");
+		if (raw.exitCode !== 0 && /is blocked/i.test(raw.stderrTail)) {
+			return this.failure("blocked", ".envrc needs `direnv allow`");
+		}
+		if (raw.exitCode !== 0) {
+			const detail = raw.stderrTail.trim().split("\n").slice(-3).join(" ").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+			return this.failure("error", detail || `direnv exited with ${raw.exitCode ?? "unknown"}`);
+		}
+		if (raw.truncated) return this.failure("error", "`direnv export json` output exceeded 16 MiB");
+
+		let parsed: unknown;
+		try {
+			parsed = raw.stdout.trim() ? JSON.parse(raw.stdout) : {};
+		} catch {
+			return this.failure("error", "could not parse `direnv export json` output");
+		}
+		if (!isRecord(parsed)) return this.failure("error", "`direnv export json` returned a non-object");
+
+		const firstLoad = this.overlay === null;
+		const oldOverlay = this.overlay ?? {};
+		const newOverlay: Env = {};
+		const unset = new Set<string>();
+		for (const [key, value] of Object.entries(parsed)) {
+			if (key.startsWith("DIRENV_")) continue;
+			if (value === null || value === undefined) unset.add(key);
+			else if (typeof value === "string") newOverlay[key] = value;
+		}
+		newOverlay[SENTINEL_VAR] = "1";
+
+		const variables = diffEnv(oldOverlay, newOverlay);
+		// On the first load, compare PATH and commands with the invoking process,
+		// rather than presenting every system PATH entry as newly added.
+		const previousPath = firstLoad ? this.baseEnv.PATH : oldOverlay.PATH;
+		const paths = diffPaths(previousPath, newOverlay.PATH);
+		const allNewCommands = await discoverNewCommands(previousPath, paths.added);
+
+		const removed = new Set([...variables.removed, ...unset]);
+		const restore: Env = {};
+		if (this.launchDiff) {
+			for (const [key, value] of Object.entries(this.launchDiff.n)) {
+				if (key === "PATH" || typeof value !== "string" || this.baseEnv[key] !== value) continue;
+				if (Object.hasOwn(newOverlay, key)) continue;
+				const pristine = this.launchDiff.p[key];
+				if (typeof pristine === "string") restore[key] = pristine;
+				else removed.add(key);
+			}
+			if (!Object.hasOwn(newOverlay, "PATH")) {
+				const cleanPath = scrubbedEnv(this.baseEnv, this.launchDiff).PATH;
+				if (cleanPath !== undefined) restore.PATH = cleanPath;
+			}
+		}
+
+		this.overlay = newOverlay;
+		this.removedKeys = removed;
+		this.launchRestore = restore;
+		this.loadedCwd = cwd;
+		this.state = this.changeRevision === startRevision ? "loaded" : "stale";
+		this.lastError = "";
+		const result = this.result("loaded", {
+			variablesAdded: variables.added,
+			variablesChanged: variables.changed,
+			variablesRemoved: variables.removed,
+			pathAdded: paths.added,
+			pathRemoved: paths.removed,
+			newCommands: allNewCommands.slice(0, MAX_REPORTED_COMMANDS),
+			commandsTruncated: allNewCommands.length > MAX_REPORTED_COMMANDS,
+			totalVars: this.varCount,
+			firstLoad,
+		});
+		if (this.state === "stale") result.summary += "\nWatched files changed during the reload; run direnv_reload again.";
+		return result;
+	}
+}

@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { deflateSync } from "node:zlib";
+import { test } from "node:test";
+import { DirenvEnvironment, decodeLaunchDiff, diffEnv, scrubbedEnv } from "../src/environment.ts";
+import type { ExportRaw } from "../src/process.ts";
+
+async function makeProject(t: { after: (fn: () => unknown) => void }): Promise<string> {
+	const cwd = await mkdtemp(join(tmpdir(), "pi-direnv-"));
+	await writeFile(join(cwd, ".envrc"), "use flake\n");
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	return cwd;
+}
+
+function success(values: Record<string, string | null>): ExportRaw {
+	return { exitCode: 0, stdout: JSON.stringify(values), stderrTail: "" };
+}
+
+function runner(results: ExportRaw[]) {
+	return async () => {
+		const result = results.shift();
+		assert.ok(result, "unexpected direnv export");
+		return result;
+	};
+}
+
+test("loads an overlay and applies exported unsets", async (t) => {
+	const cwd = await makeProject(t);
+	const env = new DirenvEnvironment({
+		baseEnv: { PATH: "/usr/bin" },
+		exportRunner: runner([success({ ADDED: "value", REMOVE_ME: null })]),
+	});
+	const result = await env.reload(cwd);
+	assert.equal(result.status, "loaded");
+	assert.equal(result.firstLoad, true);
+	assert.equal(env.active, true);
+	assert.deepEqual(env.apply({ REMOVE_ME: "old", KEEP: "yes" }, cwd), {
+		KEEP: "yes",
+		ADDED: "value",
+		PI_DIRENV: "1",
+	});
+});
+
+test("keeps the previous environment after blocked and failed reloads", async (t) => {
+	const cwd = await makeProject(t);
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: runner([
+			success({ VALUE: "working" }),
+			{ exitCode: 1, stdout: "", stderrTail: ".envrc is blocked" },
+			{ exitCode: 1, stdout: "", stderrTail: "evaluation failed" },
+		]),
+	});
+	await env.reload(cwd);
+	assert.equal((await env.reload(cwd)).status, "blocked");
+	assert.equal(env.apply({}, cwd).VALUE, "working");
+	assert.equal((await env.reload(cwd)).status, "error");
+	assert.equal(env.apply({}, cwd).VALUE, "working");
+});
+
+test("deletes variables removed by a successful reload", async (t) => {
+	const cwd = await makeProject(t);
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: runner([success({ OLD: "old", SHARED: "before" }), success({ SHARED: "after" })]),
+	});
+	await env.reload(cwd);
+	const result = await env.reload(cwd);
+	assert.deepEqual(result.variablesRemoved, ["OLD"]);
+	assert.deepEqual(result.variablesChanged, ["SHARED"]);
+	const applied = env.apply({ OLD: "inherited", SHARED: "inherited" }, cwd);
+	assert.equal(applied.OLD, undefined);
+	assert.equal(applied.SHARED, "after");
+});
+
+test("scrubs launch PATH additions and resets launch-time variables", async (t) => {
+	const cwd = await makeProject(t);
+	const diff = {
+		p: { PATH: "/usr/bin", CHANGED: "system" },
+		n: { PATH: "/dev/bin:/usr/bin", CHANGED: "dev", ADDED: "dev" },
+	};
+	const encoded = deflateSync(JSON.stringify(diff)).toString("base64").replace(/\+/g, "-").replace(/\//g, "_");
+	const baseEnv = {
+		DIRENV_DIFF: encoded,
+		PATH: "/dev/bin:/wrapper/bin:/usr/bin",
+		CHANGED: "dev",
+		ADDED: "dev",
+	};
+	let exportedEnv: NodeJS.ProcessEnv | undefined;
+	const env = new DirenvEnvironment({
+		baseEnv,
+		exportRunner: async (_cwd, subprocessEnv) => {
+			exportedEnv = subprocessEnv;
+			return success({ PATH: "/fresh/bin:/usr/bin" });
+		},
+	});
+	await env.reload(cwd);
+	assert.equal(exportedEnv?.PATH, "/wrapper/bin:/usr/bin");
+	const applied = env.apply(baseEnv, cwd);
+	assert.equal(applied.PATH, "/fresh/bin:/usr/bin");
+	assert.equal(applied.CHANGED, "system");
+	assert.equal(applied.ADDED, undefined);
+});
+
+test("uses the scrubbed PATH when a reload no longer exports PATH", async (t) => {
+	const cwd = await makeProject(t);
+	const diff = { p: { PATH: "/usr/bin" }, n: { PATH: "/dev/bin:/usr/bin" } };
+	const encoded = deflateSync(JSON.stringify(diff)).toString("base64");
+	const baseEnv = { DIRENV_DIFF: encoded, PATH: "/dev/bin:/wrapper/bin:/usr/bin" };
+	const env = new DirenvEnvironment({ baseEnv, exportRunner: runner([success({})]) });
+	await env.reload(cwd);
+	assert.equal(env.apply(baseEnv, cwd).PATH, "/wrapper/bin:/usr/bin");
+});
+
+test("reports only commands absent from the previous PATH", async (t) => {
+	const cwd = await makeProject(t);
+	const oldBin = join(cwd, "old-bin");
+	const newBin = join(cwd, "new-bin");
+	await mkdir(oldBin);
+	await mkdir(newBin);
+	await Promise.all([
+		writeFile(join(oldBin, "existing"), ""),
+		writeFile(join(newBin, "existing"), ""),
+		writeFile(join(newBin, "genuinely-new"), ""),
+	]);
+	const env = new DirenvEnvironment({
+		baseEnv: { PATH: oldBin },
+		exportRunner: runner([success({ PATH: `${oldBin}:${newBin}` })]),
+	});
+	const result = await env.reload(cwd);
+	assert.deepEqual(result.newCommands, ["genuinely-new"]);
+	assert.deepEqual(result.pathAdded, [newBin]);
+});
+
+test("marks an environment stale when files change during export", async (t) => {
+	const cwd = await makeProject(t);
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: async () => {
+			env.markStale();
+			return success({ VALUE: "loaded" });
+		},
+	});
+	env.state = "loading";
+	const result = await env.reload(cwd);
+	assert.equal(result.status, "loaded");
+	assert.equal(env.state, "stale");
+	assert.match(result.summary, /changed during the reload/);
+	assert.equal(env.apply({}, cwd).VALUE, "loaded");
+});
+
+test("deleting .envrc disables and clears the old overlay", async (t) => {
+	const cwd = await makeProject(t);
+	const env = new DirenvEnvironment({ baseEnv: {}, exportRunner: runner([success({ VALUE: "loaded" })]) });
+	await env.reload(cwd);
+	await rm(join(cwd, ".envrc"));
+	assert.equal((await env.reload(cwd)).status, "disabled");
+	assert.equal(env.active, false);
+	assert.deepEqual(env.apply({ VALUE: "inherited" }, cwd), { VALUE: "inherited" });
+});
+
+test("environment helpers handle malformed diffs and deterministic variable diffs", () => {
+	assert.equal(decodeLaunchDiff("not a diff"), null);
+	assert.deepEqual(diffEnv({ SAME: "1", OLD: "1" }, { SAME: "1", NEW: "1" }), {
+		added: ["NEW"],
+		changed: [],
+		removed: ["OLD"],
+	});
+	assert.deepEqual(scrubbedEnv({ HOME: "/home/test", SECRET: "hidden" }, null), { HOME: "/home/test" });
+});

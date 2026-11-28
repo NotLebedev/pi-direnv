@@ -37,14 +37,12 @@ Global (all projects):
 
 ```bash
 git clone <this repo> ~/.pi/agent/extensions/pi-direnv
-# or copy the single file:
-mkdir -p ~/.pi/agent/extensions/pi-direnv && cp direnv.ts ~/.pi/agent/extensions/pi-direnv/
 ```
 
-Project-local (`.pi/extensions/pi-direnv/direnv.ts`, requires project trust):
+Project-local (requires project trust):
 
 ```bash
-mkdir -p .pi/extensions && cp direnv.ts .pi/extensions/pi-direnv.ts
+git clone <this repo> .pi/extensions/pi-direnv
 ```
 
 Or quickly test it: `pi -e ./direnv.ts`
@@ -121,9 +119,9 @@ The extension defends against this in two ways:
   `bash` tool identity against its own. If another extension owns it, you get
   a warning notification and the status footer shows
   `direnv: N vars — env NOT applied (bash: <owner>)`.
-- **`direnv_reload` self-check** — every successful reload runs
-  `printenv PI_DIRENV` through the *actual* bash tool the agent uses and
-  verifies the sentinel comes back. If not, the reload result carries a loud
+- **`direnv_reload` self-check** — every successful reload prints
+  `PI_DIRENV` through the *actual* bash tool the agent uses and verifies
+  the sentinel comes back. If not, the reload result carries a loud
   `WARNING: the dev shell env is NOT reaching the bash tool…` line (and
   `env_applied: false` in the structured result), so the agent knows the
   packages it just "reloaded" are still unusable.
@@ -139,6 +137,8 @@ this extension loads before it) and run `/reload`.
   approve it for you — that is direnv's safety model, kept intact.
 - The initial load happens in the background at session start; the first bash
   tool call waits for it to finish so commands always see the dev shell.
+- A failed, cancelled, or blocked reload keeps the previously loaded
+  environment active. Deleting `.envrc` disables and clears it instead.
 - Variables removed from the flake are actively unset in spawned shells
   (the previous overlay's keys are tracked and deleted on reload).
 - Launching pi from a shell where direnv had already loaded is fully
@@ -148,5 +148,29 @@ this extension loads before it) and run `/reload`.
   while dev-shell packages removed from the flake disappear — the same
   semantics as reloading direnv in a normal shell. When `DIRENV_DIFF` is
   absent (pi launched outside a direnv directory) the behavior is unchanged.
-- Projects without `.envrc` are left completely untouched — no tools are
-  registered and bash behaves exactly like the built-in one.
+- Projects without `.envrc` are left untouched: no tools are registered at
+  session start and bash behaves exactly like the built-in one. Running
+  `/direnv reload` or `/direnv allow` after creating `.envrc` activates them.
+
+## Code layout
+
+- `direnv.ts` — stable Pi package entry point.
+- `src/extension.ts` — Pi tools, command, events, UI, and file watcher.
+- `src/environment.ts` — session state, export parsing, environment diffs,
+  launch-time `DIRENV_DIFF` handling, and environment application.
+- `src/process.ts` — bounded, cancellable `direnv export` subprocess.
+- `src/report.ts` — human-readable reload and status messages.
+- `src/config.ts` — shared constants and types.
+
+## Development
+
+Requires Node.js 22.19 or newer.
+
+```bash
+npm install
+npm test
+npm run typecheck
+```
+
+The tests use Node's built-in test runner and do not require a Pi session or
+an approved `.envrc`.
