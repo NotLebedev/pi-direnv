@@ -4,6 +4,18 @@
 	"description": "direnv / nix flake dev shell environment integration for the pi coding agent",
 	"keywords": ["pi", "pi-extension", "direnv", "nix", "flake"],
 	"license": "MIT",
+	"type": "module",
+	"scripts": {
+		"test": "node --experimental-strip-types --test test/*.test.ts",
+		"typecheck": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-ai": "1.6.0",
+		"@earendil-works/pi-coding-agent": "1.6.0",
+		"@types/node": "22.19.19",
+		"typebox": "1.3.27",
+		"typescript": "^5.9.3"
+	},
 	"pi": {
 		"extensions": ["./direnv.ts"]
 	}
