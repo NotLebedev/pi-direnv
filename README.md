@@ -141,5 +141,12 @@ this extension loads before it) and run `/reload`.
   tool call waits for it to finish so commands always see the dev shell.
 - Variables removed from the flake are actively unset in spawned shells
   (the previous overlay's keys are tracked and deleted on reload).
+- Launching pi from a shell where direnv had already loaded is fully
+  supported: the inherited `DIRENV_DIFF` records exactly what direnv added
+  to the launching shell, and that frozen launch-time snapshot is scrubbed
+  from the base environment. System packages (git, ...) survive reloads,
+  while dev-shell packages removed from the flake disappear — the same
+  semantics as reloading direnv in a normal shell. When `DIRENV_DIFF` is
+  absent (pi launched outside a direnv directory) the behavior is unchanged.
 - Projects without `.envrc` are left completely untouched — no tools are
   registered and bash behaves exactly like the built-in one.

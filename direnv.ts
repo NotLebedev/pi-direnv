@@ -21,6 +21,17 @@
  * of the environment pi itself was started in. direnv bookkeeping variables
  * (DIRENV_*) are filtered out of the injected overlay.
  *
+ * When pi is launched from a shell where direnv had already loaded (the common
+ * case: cd into the project, then start pi), process.env.PATH carries a frozen
+ * snapshot of the *launch-time* dev shell. Without intervention that snapshot
+ * would persist in every spawned command forever, even after packages are
+ * removed from the flake. pi inherits the launching shell's DIRENV_DIFF, a
+ * record of exactly what direnv added, so the extension can scrub those
+ * launch-time additions from the base PATH and unset launch-time variables
+ * that the current export no longer produces: system packages (git, ...) stay,
+ * removed dev-shell packages (cowsay, ...) disappear on reload — the same
+ * semantics as reloading direnv in a normal shell.
+ *
  * Requires: direnv (and nix, for `use flake` projects) in PATH, an `.envrc`
  * in the project root that has been approved with `direnv allow`.
  */
@@ -33,6 +44,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readdirSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inflateSync } from "node:zlib";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -117,6 +129,71 @@ interface LoadResult {
 }
 
 // ---------------------------------------------------------------------------
+// Launch-time direnv state (DIRENV_DIFF)
+// ---------------------------------------------------------------------------
+
+/**
+ * The diff direnv applied to the shell pi was launched from: p = pristine
+ * environment before .envrc, n = environment after it. pi inherited this via
+ * process.env.DIRENV_DIFF (urlsafe-base64 of zlib-deflated JSON).
+ */
+interface LaunchDiff {
+	p: Record<string, string>;
+	n: Record<string, string>;
+}
+
+let launchDiffCache: LaunchDiff | null | undefined; // undefined = not decoded yet
+let launchKeysCache: string[] | undefined;
+
+/** Decodes DIRENV_DIFF, or null when absent/malformed (pi launched outside direnv). */
+function decodeLaunchDiff(): LaunchDiff | null {
+	if (launchDiffCache !== undefined) return launchDiffCache;
+	launchDiffCache = null;
+	const raw = process.env.DIRENV_DIFF;
+	if (typeof raw !== "string" || raw.length === 0) return launchDiffCache;
+	try {
+		const b64 = raw.replace(/-/g, "+").replace(/_/g, "/");
+		const parsed = JSON.parse(inflateSync(Buffer.from(b64, "base64")).toString("utf8"));
+		if (parsed && typeof parsed === "object" && parsed.p && typeof parsed.p === "object" && parsed.n && typeof parsed.n === "object") {
+			launchDiffCache = { p: parsed.p as Record<string, string>, n: parsed.n as Record<string, string> };
+		}
+	} catch {
+		/* malformed or not a direnv diff: fall back to using process.env as-is */
+	}
+	return launchDiffCache;
+}
+
+/** PATH entries the launching shell's direnv added (the frozen launch-time dev shell). */
+function launchAddedPathDirs(): Set<string> {
+	const diff = decodeLaunchDiff();
+	if (!diff) return new Set();
+	const pristine = new Set(((diff.p.PATH as string | undefined) ?? "").split(":").filter(Boolean));
+	const added = ((diff.n.PATH as string | undefined) ?? "").split(":").filter(Boolean);
+	return new Set(added.filter((dir) => !pristine.has(dir)));
+}
+
+/**
+ * Variable names direnv added to the launching shell (and that pi's environment
+ * still carries with the exact value direnv set — anything since overridden is
+ * left alone). These may need to be unset from spawned commands when the
+ * current export no longer produces them.
+ */
+function launchDirenvKeys(): string[] {
+	if (launchKeysCache !== undefined) return launchKeysCache;
+	launchKeysCache = [];
+	const diff = decodeLaunchDiff();
+	if (!diff) return launchKeysCache;
+	for (const key of Object.keys(diff.n)) {
+		if (key in diff.p) continue;
+		const value = diff.n[key];
+		if (typeof value !== "string") continue;
+		if (process.env[key] !== value) continue; // redefined after launch: leave it
+		launchKeysCache.push(key);
+	}
+	return launchKeysCache;
+}
+
+// ---------------------------------------------------------------------------
 // direnv export runner
 // ---------------------------------------------------------------------------
 
@@ -133,6 +210,20 @@ function scrubbedEnv(): NodeJS.ProcessEnv {
 	for (const key of ENV_ALLOWLIST) {
 		const value = process.env[key];
 		if (value !== undefined) env[key] = value;
+	}
+	// pi is often launched from a shell where direnv had already loaded the
+	// project: process.env.PATH then contains a frozen snapshot of that
+	// launch-time dev shell. Scrub exactly what direnv added back then (per the
+	// inherited DIRENV_DIFF) so the export is computed against the pristine
+	// system PATH: system packages survive, removed dev-shell packages do not.
+	// Subtraction (not wholesale replacement with the pristine PATH) keeps any
+	// PATH entries added after the direnv load, e.g. by pi launch wrappers.
+	const launchAdded = launchAddedPathDirs();
+	if (launchAdded.size > 0 && env.PATH) {
+		env.PATH = env.PATH
+			.split(":")
+			.filter((dir) => dir && !launchAdded.has(dir))
+			.join(":");
 	}
 	return env;
 }
@@ -517,6 +608,15 @@ async function loadDirenv(
 	// deleted from spawned environments.
 	const nextRemoved = new Set<string>(removed);
 	for (const key of unsetFromExport) nextRemoved.add(key);
+
+	// Variables pi inherited from the launch-time direnv session that the
+	// current export no longer produces must likewise be deleted from spawned
+	// environments; otherwise e.g. a variable removed from flake.nix would
+	// persist for the whole session after pi is (re)launched in a shell where
+	// direnv was already loaded.
+	for (const key of launchDirenvKeys()) {
+		if (!(key in newOverlay)) nextRemoved.add(key);
+	}
 
 	overlay = newOverlay;
 	removedKeys = nextRemoved;
