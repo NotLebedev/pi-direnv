@@ -118,7 +118,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		updateStatus(ctx);
 		if (!staleNotifyShown) {
 			staleNotifyShown = true;
-			notify(ctx, `direnv: ${reason} — environment is stale. The agent should call direnv_reload.`, "info");
+			notify(ctx, `direnv: ${reason}; run /direnv reload to pick up the change.`, "info");
 		}
 	}
 
@@ -126,13 +126,12 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		return changed.length === 1 ? changed[0].path : `${changed.length} files direnv watches`;
 	}
 
-	/** Model-visible reminder appended to a bash result when the env went stale. */
-	function staleNotice(label: string): string {
-		return (
-			`[direnv] ${label} changed since the last direnv_reload; this command ran with the previous environment. ` +
-			"Call direnv_reload before running commands that depend on the new flake or .envrc - " +
-			"new packages only become available after a successful reload."
-		);
+	/**
+	 * Single model-visible reminder, attached to the bash or edit result that
+	 * made the environment stale. Callers supply only what changed.
+	 */
+	function staleReminder(reason: string): string {
+		return `[direnv] ${reason} Call direnv_reload before running commands that need the new environment.`;
 	}
 
 	/**
@@ -174,10 +173,10 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 				const result = await bashTool.execute(toolCallId, params, signal, onUpdate, toolCtx);
 				const label = detectChanges(toolCtx);
 				if (!label) return result;
-				return {
-					...result,
-					content: [...result.content, { type: "text" as const, text: staleNotice(label) }],
-				};
+				const text = staleReminder(
+					`${label} changed since the last direnv_reload, so this command ran with the previous environment.`,
+				);
+				return { ...result, content: [...result.content, { type: "text" as const, text }] };
 			},
 		});
 
@@ -297,10 +296,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 				...(event.content ?? []),
 				{
 					type: "text" as const,
-					text:
-						`[direnv] ${input.path} is a file direnv watches, so the bash tool environment is now stale. ` +
-						"Call the direnv_reload tool before running commands that depend on the new flake or .envrc; " +
-						"new packages only become available after direnv_reload succeeds.",
+					text: staleReminder(`${input.path} is a file direnv watches, so the environment is now stale.`),
 				},
 			],
 			structuredContent: event.structuredContent,
