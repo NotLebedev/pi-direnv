@@ -5,28 +5,24 @@ description: Add or update tools and environment variables in a project's Nix de
 
 # Manage a project dev shell
 
-Use this workflow when the task needs a command that is not available in the current Bash environment, or when the user asks to change the project's dev shell. A missing command required to complete the task is sufficient reason to make a minimal dev-shell change; do not add unrelated packages.
+Use this workflow when a command needed for the task is missing, or when the user asks to change the project's dev shell. A missing command is sufficient reason for a minimal dev-shell change; do not add unrelated packages.
 
 ## Inspect before changing
 
-1. Check the current environment first: use Bash `command -v <command>` and, when relevant, `<command> --version`. Do not add a tool that is already available and sufficient.
-2. Read the repository's `AGENTS.md` and inspect the existing environment setup (`.envrc`, `flake.nix`, `flake.lock`, `devshell.toml`, or other documented shell configuration). Follow the project's existing conventions and edit the correct dev shell.
-3. If the project uses a Nix flake, identify the package attribute that provides the requested executable; package and executable names may differ. Add only the necessary package to the intended shell. Add environment variables to that shell only when needed, and never put secrets in a flake. Do not name project variables with the `DIRENV_` prefix: pi-direnv filters that prefix as direnv-internal state.
-4. Do not update unrelated inputs or regenerate `flake.lock` broadly. Change the lockfile only when a required input change or Nix operation calls for it.
-5. If the project has no configured dev shell, do not invent one unless the user asked for that setup. Explain the situation and ask only for information needed to make the requested change safely.
+1. Confirm the command is really missing: `command -v <command>`, then `<command> --version`. Never add a tool that is already available.
+2. Read the project's `AGENTS.md` and its existing dev-shell config (`.envrc`, `flake.nix`, `devshell.toml`, ...), and extend that rather than adding a second setup.
+3. In a flake, find the attribute that provides the executable — package and binary names often differ — and add only what is needed. Never put secrets in a flake.
+4. Do not update unrelated inputs or regenerate `flake.lock` broadly.
+5. If the project has no dev shell, do not invent one; explain what is missing and ask.
 
 ## Reload and verify
 
-After editing `.envrc`, `flake.nix`, `flake.lock`, or `devshell.toml`, call the current Pi session's `direnv_reload` tool before using the changed environment. A successful reload replaces the environment; it is not a merge. Check the tool result: the status should be `loaded`, and `env_applied` should not be false. A blocked or failed reload does not make new tools available; do not claim success based only on the file edit.
+After changing anything that influences the dev shell (`.envrc`, flake inputs, or any other file direnv tracks), call the current Pi session's `direnv_reload` tool. Treat the change as unverified until then.
 
-Then use this session's Bash to verify the exact command with `command -v` and, if practical, run a small version or help check. For environment variables, print the expected variable or otherwise verify the expected value without exposing secrets. Continue the original task only after verification succeeds. If the new command is still missing, report what failed and inspect the reload result and Bash-tool ownership/conflict warning rather than silently switching to a different shell.
+Verify with this session's Bash: `command -v <command>` plus a version or help check, and print expected variables without exposing secrets. A blocked or failed reload does not make new tools available — do not report success based only on the file edit.
 
-Environment reloads are scoped to one Pi process/session. If a subagent edits the flake and calls `direnv_reload`, that updates the subagent's Bash environment only. The parent agent must call its own `direnv_reload` after the shared file changes before using the new package or variables.
+## Report and clean up
 
-## Report and clean up changes
+Tell the user what you changed (package or setting, and file) and that it affects everyone who loads this dev shell. Remove a task-only addition before wrapping up unless it belongs in the project's normal development; do not commit unless asked.
 
-Tell the user when you change a dev-shell file: name the package or setting, the file changed, and that it affects people who load this project's dev shell. A one-off tool addition is valid when it unblocks the task, but do not silently turn it into a permanent project dependency. Before wrapping up, remove a task-only package addition unless it is needed for the project's normal development or the user explicitly asked to keep it. Preserve unrelated edits, reload this Pi session after cleanup if you still need the shell, and report whether the change was retained or reverted. Do not create a commit unless the user asks; only recommend retaining a dependency for the shared flake when there is a project-wide reason for contributors to have it.
-
-## Approval and safety
-
-Never run `direnv allow` or otherwise approve `.envrc` automatically. If direnv reports that `.envrc` is blocked, stop and ask the user to approve it with `direnv allow` or `/direnv allow`; do not bypass the block. Do not overwrite an existing project environment configuration just to make a package available.
+Never run `direnv allow` yourself. If direnv reports `.envrc` as blocked, ask the user to approve it with `/direnv allow`.
