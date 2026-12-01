@@ -6,13 +6,16 @@ import {
 	type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { realpathSync, watch } from "node:fs";
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { SENTINEL_VAR, WATCHED_FILES, type LoadOptions } from "./config.ts";
+import { SENTINEL_VAR, type LoadOptions, type WatchEntry } from "./config.ts";
 import { DirenvEnvironment, findEnvrcDir } from "./environment.ts";
 import { footerText, resultSeverity, startReloadProgress, statusText } from "./report.ts";
+
+/** Minimum gap between direnv watch-list stat passes. */
+const CHECK_INTERVAL_MS = 500;
 
 function canonicalPath(path: string): string {
 	try {
@@ -71,8 +74,9 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	let toolsRegistered = false;
 	let initialLoadDone: Promise<unknown> = Promise.resolve();
 	let initialLoadController: AbortController | undefined;
-	let stopWatchers = () => {};
 	let staleNotifyShown = false;
+	let watchesWarnShown = false;
+	let lastCheckAt = 0;
 	let bashOwner: string | null = null;
 	let ownerNotifyShown = false;
 
@@ -87,9 +91,20 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		ctx.ui.setStatus("direnv", text);
 	}
 
+	function warnIfWatchesUnavailable(ctx: ExtensionContext): void {
+		if (watchesWarnShown || env.watches !== null) return;
+		watchesWarnShown = true;
+		notify(
+			ctx,
+			"direnv: `direnv export json` reported no watched files (`DIRENV_WATCHES`); automatic change detection is disabled — call direnv_reload after editing dev-shell files.",
+			"warning",
+		);
+	}
+
 	async function reload(ctx: ExtensionContext, options: LoadOptions = {}) {
 		const result = await env.reload(ctx.cwd, options);
 		if (result.status === "loaded" && env.state === "loaded") staleNotifyShown = false;
+		if (result.status === "loaded") warnIfWatchesUnavailable(ctx);
 		updateStatus(ctx);
 		if (result.status === "loaded" && env.state === "stale" && !staleNotifyShown) {
 			staleNotifyShown = true;
@@ -98,39 +113,42 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		return result;
 	}
 
-	function markStale(ctx: ExtensionContext, file: string): void {
+	function markStale(ctx: ExtensionContext, reason: string): void {
 		if (!env.markStale()) return;
 		updateStatus(ctx);
 		if (!staleNotifyShown) {
 			staleNotifyShown = true;
-			notify(ctx, `direnv: ${file} changed — environment is stale. The agent should call direnv_reload.`, "info");
+			notify(ctx, `direnv: ${reason} — environment is stale. The agent should call direnv_reload.`, "info");
 		}
 	}
 
-	function startWatchers(ctx: ExtensionContext): void {
-		stopWatchers();
-		// Watch the directory that owns the .envrc (possibly an ancestor of
-		// ctx.cwd), so edits to the actual env files mark the environment stale.
-		const envrcDir = findEnvrcDir(ctx.cwd);
-		if (!envrcDir) return;
-		let debounce: NodeJS.Timeout | undefined;
-		let changedFile = "a watched file";
-		try {
-			const watcher = watch(envrcDir, { persistent: false }, (_event, filename) => {
-				const name = filename?.toString();
-				if (name && !WATCHED_FILES.some((file) => file === name)) return;
-				if (name) changedFile = name;
-				clearTimeout(debounce);
-				debounce = setTimeout(() => markStale(ctx, changedFile), 400);
-			});
-			stopWatchers = () => {
-				clearTimeout(debounce);
-				watcher.close();
-				stopWatchers = () => {};
-			};
-		} catch {
-			stopWatchers = () => {};
-		}
+	function describeChanged(changed: WatchEntry[]): string {
+		return changed.length === 1 ? changed[0].path : `${changed.length} files direnv watches`;
+	}
+
+	/** Model-visible reminder appended to a bash result when the env went stale. */
+	function staleNotice(label: string): string {
+		return (
+			`[direnv] ${label} changed since the last direnv_reload; this command ran with the previous environment. ` +
+			"Call direnv_reload before running commands that depend on the new flake or .envrc - " +
+			"new packages only become available after a successful reload."
+		);
+	}
+
+	/**
+	 * Compare the files direnv itself watches against the snapshot taken during
+	 * the last export. Cheap (a few stats, throttled) and only runs while the
+	 * environment is loaded; it catches changes made by external commands and
+	 * tools that filesystem watchers can miss.
+	 */
+	function detectChanges(ctx: ExtensionContext): string | null {
+		if (Date.now() - lastCheckAt < CHECK_INTERVAL_MS) return null;
+		lastCheckAt = Date.now();
+		const changed = env.changedWatches();
+		if (!changed.length) return null;
+		const label = describeChanged(changed);
+		markStale(ctx, `${label} changed`);
+		return label;
 	}
 
 	function registerTools(ctx: ExtensionContext): void {
@@ -149,11 +167,17 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 			promptGuidelines: [
 				...(bashTool.promptGuidelines ?? []),
 				"This project uses direnv (see .envrc, typically `use flake`): the bash tool already runs with the nix flake dev shell environment applied, so dev shell packages are directly callable.",
-				"After flake.nix, flake.lock, devshell.toml, or .envrc is edited, call direnv_reload before running commands that depend on the change; the bash tool keeps using the old environment until then.",
+				"When the dev-shell inputs change (the files direnv watches: .envrc, flake files, and anything added with watch_file/watch_dir), call direnv_reload before running commands that depend on the change; the bash tool keeps using the old environment until then.",
 			],
 			async execute(toolCallId, params, signal, onUpdate, toolCtx) {
 				await initialLoadDone.catch(() => undefined);
-				return bashTool.execute(toolCallId, params, signal, onUpdate, toolCtx);
+				const result = await bashTool.execute(toolCallId, params, signal, onUpdate, toolCtx);
+				const label = detectChanges(toolCtx);
+				if (!label) return result;
+				return {
+					...result,
+					content: [...result.content, { type: "text" as const, text: staleNotice(label) }],
+				};
 			},
 		});
 
@@ -161,10 +185,10 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 			name: "direnv_reload",
 			label: "Reload direnv",
 			description:
-				"Reload the project's direnv environment by running `direnv export json` (rebuilding the nix flake dev shell if needed) and apply it to the bash tool. Returns changed variables, PATH directories, and commands. Call this after editing flake.nix, flake.lock, devshell.toml, or .envrc, before commands that rely on the update.",
-			promptSnippet: "Reload the project's direnv/nix dev shell environment after flake or .envrc changes",
+				"Reload the project's direnv environment by running `direnv export json` (rebuilding the nix flake dev shell if needed) and apply it to the bash tool. Returns changed variables, PATH directories, and commands. Call this after the files direnv watches changed (`.envrc`, flake files, watch_file/watch_dir targets), before commands that rely on the update.",
+			promptSnippet: "Reload the project's direnv/nix dev shell environment after dev-shell input changes",
 			promptGuidelines: [
-				"Use direnv_reload after editing flake.nix, flake.lock, devshell.toml, or .envrc, and before running commands that need packages from the updated flake.",
+				"Use direnv_reload after the files direnv watches changed (`.envrc`, flake files, watch_file/watch_dir targets), and before running commands that need packages from the updated flake.",
 			],
 			parameters: Type.Object({}),
 			outputSchema: Type.Object({
@@ -218,7 +242,6 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 
 	function activate(ctx: ExtensionContext): void {
 		registerTools(ctx);
-		startWatchers(ctx);
 	}
 
 	pi.on("session_start", (_event, ctx) => {
@@ -257,28 +280,25 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	pi.on("session_shutdown", () => {
 		active = false;
 		initialLoadController?.abort();
-		stopWatchers();
 	});
 
 	pi.on("tool_result", (event, ctx) => {
-		if (env.state === "disabled" || event.isError || (event.toolName !== "edit" && event.toolName !== "write")) return;
+		if (event.isError || (event.toolName !== "edit" && event.toolName !== "write")) return;
 		const input = event.input as { path?: string } | undefined;
 		if (!input?.path) return;
-		const path = resolve(ctx.cwd, input.path);
-		// Watched files may live in the .envrc directory, which can be an
-		// ancestor of ctx.cwd, so match against both bases.
-		const envrcDir = findEnvrcDir(ctx.cwd);
-		const bases = envrcDir && envrcDir !== resolve(ctx.cwd) ? [ctx.cwd, envrcDir] : [ctx.cwd];
-		const file = WATCHED_FILES.find((candidate) => bases.some((base) => resolve(base, candidate) === path));
-		if (!file) return;
-		markStale(ctx, file);
+		// Membership in direnv's watch list is enough: the tool just wrote the
+		// file, so its mtime is newer than the snapshot by construction. Marking
+		// here (not only on the next bash call) delivers the reminder attached
+		// to the edit result, the earliest point where the agent can act on it.
+		if (!env.isWatchedPath(resolve(ctx.cwd, input.path))) return;
+		markStale(ctx, `${input.path} was modified`);
 		return {
 			content: [
 				...(event.content ?? []),
 				{
 					type: "text" as const,
 					text:
-						`[direnv] ${file} was modified. The bash tool environment is now stale. ` +
+						`[direnv] ${input.path} is a file direnv watches, so the bash tool environment is now stale. ` +
 						"Call the direnv_reload tool before running commands that depend on the new flake or .envrc; " +
 						"new packages only become available after direnv_reload succeeds.",
 				},

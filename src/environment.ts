@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { inflateSync } from "node:zlib";
@@ -9,6 +9,7 @@ import {
 	type LoadOptions,
 	type LoadResult,
 	type LoadStatus,
+	type WatchEntry,
 } from "./config.ts";
 import { runDirenvExport, type ExportOptions, type ExportRaw } from "./process.ts";
 import { buildSummary } from "./report.ts";
@@ -44,6 +45,34 @@ export function decodeLaunchDiff(raw: string | undefined): LaunchDiff | null {
 		const parsed: unknown = JSON.parse(inflateSync(Buffer.from(base64, "base64")).toString("utf8"));
 		if (!isRecord(parsed) || !isRecord(parsed.p) || !isRecord(parsed.n)) return null;
 		return { p: parsed.p, n: parsed.n };
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * DIRENV_WATCHES is urlsafe-base64 of zlib-deflated JSON: the exact files
+ * direnv compares (path, whole-second mtime, existence) to decide whether the
+ * environment is stale. Entries may live anywhere: `.envrc`, its allow/deny
+ * markers, `watch_file`/`watch_dir` targets, nix-direnv's flake inputs and
+ * cached profile rc. Returns null when direnv did not report a usable list.
+ */
+export function decodeWatches(raw: string | undefined): WatchEntry[] | null {
+	if (!raw) return null;
+	try {
+		const base64 = raw.replace(/-/g, "+").replace(/_/g, "/");
+		const parsed: unknown = JSON.parse(inflateSync(Buffer.from(base64, "base64")).toString("utf8"));
+		if (!Array.isArray(parsed)) return null;
+		const watches: WatchEntry[] = [];
+		for (const item of parsed) {
+			if (!isRecord(item)) return null;
+			const { path, modtime, exists } = item;
+			if (typeof path !== "string" || !path) return null;
+			if (typeof modtime !== "number" || !Number.isFinite(modtime)) return null;
+			if (typeof exists !== "boolean") return null;
+			watches.push({ path, modtime: Math.floor(modtime), exists });
+		}
+		return watches;
 	} catch {
 		return null;
 	}
@@ -139,6 +168,8 @@ export class DirenvEnvironment {
 	state: DirenvState = "disabled";
 	lastError = "";
 	loadedCwd: string | null = null;
+	/** Snapshot from the last successful export; null when direnv reported none. */
+	watches: WatchEntry[] | null = null;
 
 	private overlay: Env | null = null;
 	private removedKeys = new Set<string>();
@@ -168,6 +199,36 @@ export class DirenvEnvironment {
 		if (this.state !== "loaded") return false;
 		this.state = "stale";
 		return true;
+	}
+
+	/**
+	 * Stat the files direnv reported and return those whose existence or
+	 * whole-second mtime no longer matches the snapshot taken at export time.
+	 * This is direnv's own staleness test, so it catches edits made by any tool
+	 * (not just Pi) and needs no filesystem watchers.
+	 */
+	changedWatches(): WatchEntry[] {
+		if (this.state !== "loaded" || !this.watches) return [];
+		const changed: WatchEntry[] = [];
+		for (const watch of this.watches) {
+			let exists = false;
+			let modtime = 0;
+			try {
+				exists = true;
+				modtime = Math.floor(statSync(watch.path).mtimeMs / 1000);
+			} catch {
+				exists = false;
+			}
+			if (exists !== watch.exists || (exists && modtime !== watch.modtime)) changed.push(watch);
+		}
+		return changed;
+	}
+
+	/** True when `file` is one of the paths direnv reported watching. */
+	isWatchedPath(file: string): boolean {
+		if (!this.watches) return false;
+		const target = resolve(file);
+		return this.watches.some((watch) => resolve(watch.path) === target);
 	}
 
 	apply(env: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
@@ -221,6 +282,7 @@ export class DirenvEnvironment {
 			this.lastError = "";
 			this.overlay = null;
 			this.loadedCwd = null;
+			this.watches = null;
 			this.removedKeys.clear();
 			this.launchRestore = {};
 			return this.result("disabled");
@@ -247,6 +309,10 @@ export class DirenvEnvironment {
 			return this.failure("error", "could not parse `direnv export json` output");
 		}
 		if (!isRecord(parsed)) return this.failure("error", "`direnv export json` returned a non-object");
+
+		// direnv's own watch list is the authority on what can make this
+		// environment stale; null means direnv reported none (detection off).
+		this.watches = typeof parsed.DIRENV_WATCHES === "string" ? decodeWatches(parsed.DIRENV_WATCHES) : null;
 
 		const firstLoad = this.overlay === null;
 		const oldOverlay = this.overlay ?? {};

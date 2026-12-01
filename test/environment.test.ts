@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { statSync, utimesSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { test } from "node:test";
-import { DirenvEnvironment, decodeLaunchDiff, diffEnv, scrubbedEnv } from "../src/environment.ts";
+import { DirenvEnvironment, decodeLaunchDiff, decodeWatches, diffEnv, scrubbedEnv } from "../src/environment.ts";
 import type { ExportRaw } from "../src/process.ts";
 
 async function makeProject(t: { after: (fn: () => unknown) => void }): Promise<string> {
@@ -24,6 +25,15 @@ function runner(results: ExportRaw[]) {
 		assert.ok(result, "unexpected direnv export");
 		return result;
 	};
+}
+
+/** Encode a DIRENV_WATCHES snapshot the way direnv does. */
+function watchesBlob(value: unknown): string {
+	return deflateSync(JSON.stringify(value)).toString("base64").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function snapshot(path: string) {
+	return { path, modtime: Math.floor(statSync(path).mtimeMs / 1000), exists: true };
 }
 
 test("loads an overlay and applies exported unsets", async (t) => {
@@ -262,4 +272,91 @@ test("environment helpers handle malformed diffs and deterministic variable diff
 		removed: ["OLD"],
 	});
 	assert.deepEqual(scrubbedEnv({ HOME: "/home/test", SECRET: "hidden" }, null), { HOME: "/home/test" });
+});
+
+test("decodes direnv's watched-file snapshot", () => {
+	const entries = [
+		{ path: "/tmp/flake.nix", modtime: 1700000000, exists: true },
+		{ path: "/tmp/deny-marker", modtime: 0, exists: false },
+	];
+	assert.deepEqual(decodeWatches(watchesBlob(entries)), entries);
+	assert.equal(decodeWatches(undefined), null);
+	assert.equal(decodeWatches(""), null);
+	assert.equal(decodeWatches("not a snapshot"), null);
+	assert.equal(decodeWatches(watchesBlob({ path: "/x" })), null);
+	assert.equal(decodeWatches(watchesBlob([{ path: "/x", modtime: 1 }])), null);
+	assert.equal(decodeWatches(watchesBlob([{ path: "", modtime: 1, exists: true }])), null);
+});
+
+test("detects staleness from direnv's own watch list, not a fixed set", async (t) => {
+	const cwd = await makeProject(t);
+	const extra = join(cwd, "nix", "extra.nix");
+	await mkdir(join(cwd, "nix"));
+	await writeFile(extra, "{}\n");
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: runner([
+			success({ VALUE: "one", DIRENV_WATCHES: watchesBlob([snapshot(join(cwd, ".envrc")), snapshot(extra)]) }),
+		]),
+	});
+	await env.reload(cwd);
+	assert.equal(env.watches?.length, 2);
+	assert.equal(env.isWatchedPath(join(cwd, ".envrc")), true);
+	assert.equal(env.isWatchedPath(join(cwd, "flake.nix")), false);
+	assert.deepEqual(env.changedWatches(), []);
+
+	const later = Math.floor(statSync(extra).mtimeMs / 1000) + 60;
+	utimesSync(extra, later, later);
+	assert.deepEqual(
+		env.changedWatches().map((watch) => watch.path),
+		[extra],
+	);
+	assert.equal(env.markStale(), true);
+	assert.equal(env.state, "stale");
+	// Checks are skipped once stale; the agent is nudged only once per load.
+	assert.deepEqual(env.changedWatches(), []);
+});
+
+test("treats a newly created watch target as a change", async (t) => {
+	const cwd = await makeProject(t);
+	const lock = join(cwd, "flake.lock");
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: runner([
+			success({ DIRENV_WATCHES: watchesBlob([{ path: lock, modtime: 0, exists: false }]) }),
+		]),
+	});
+	await env.reload(cwd);
+	assert.deepEqual(env.changedWatches(), []);
+	await writeFile(lock, "{}");
+	assert.deepEqual(
+		env.changedWatches().map((watch) => watch.path),
+		[lock],
+	);
+});
+
+test("does not report staleness from files rewritten during the reload", async (t) => {
+	const cwd = await makeProject(t);
+	// nix-direnv rewrites its cached profile rc while loading, then watches it.
+	const profile = join(cwd, ".direnv", "flake-profile.rc");
+	await mkdir(dirname(profile), { recursive: true });
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: async () => {
+			await writeFile(profile, "export A=2\n");
+			return success({ A: "2", DIRENV_WATCHES: watchesBlob([snapshot(profile)]) });
+		},
+	});
+	assert.equal((await env.reload(cwd)).status, "loaded");
+	assert.equal(env.state, "loaded");
+	assert.deepEqual(env.changedWatches(), []);
+});
+
+test("disables change detection when direnv reports no watch list", async (t) => {
+	const cwd = await makeProject(t);
+	const env = new DirenvEnvironment({ baseEnv: {}, exportRunner: runner([success({ VALUE: "loaded" })]) });
+	await env.reload(cwd);
+	assert.equal(env.watches, null);
+	assert.deepEqual(env.changedWatches(), []);
+	assert.equal(env.isWatchedPath(join(cwd, ".envrc")), false);
 });

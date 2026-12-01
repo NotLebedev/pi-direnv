@@ -11,8 +11,10 @@ use it without restarting Pi.
   direnv itself, `.envrc` is discovered by walking up from the session's working
   directory, and the loaded environment applies to the whole tree rooted at the
   `.envrc` directory. The agent's bash tool and `!` / `!!` commands use it.
-- Reloads the environment after changes to `.envrc`, `flake.nix`, `flake.lock`,
-  or `devshell.toml`; new packages and variables are available right away.
+- Reloads the environment when the dev shell's inputs change. It uses direnv's
+  own record of the files it tracks (`DIRENV_WATCHES`), so `watch_file` /
+  `watch_dir` entries and flake inputs are honored without configuration; new
+  packages and variables are available to agent right away.
 - Reminds the agent when the environment needs reloading. The agent can reload it
   automatically, or you can use `/direnv reload`.
 - Provides `/direnv` for status, `/direnv reload` to reload, and
@@ -67,10 +69,10 @@ pi
 
 1. At session start, pi-direnv loads `.envrc` so the agent's bash commands use
    the project's environment.
-2. You or the agent adds a package or changes configuration in the flake.
-3. pi-direnv marks the environment stale and reminds the agent to call
-   `direnv_reload`. This reloads direnv and injects the updated environment into
-   the bash tool.
+2. You or the agent adds a package or changes dev-shell configuration.
+3. pi-direnv notices that direnv's tracked inputs changed, marks the environment
+   stale, and reminds the agent to call `direnv_reload`. This tool reloads direnv
+   and injects the updated environment into the bash tool.
 4. The agent can now use the new package in bash, without restarting Pi.
 
 You can also reload manually with `/direnv reload`. If `.envrc` changed, approve
