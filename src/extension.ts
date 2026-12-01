@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { SENTINEL_VAR, type LoadOptions, type WatchEntry } from "./config.ts";
 import { DirenvEnvironment, findEnvrcDir } from "./environment.ts";
+import { StaleNags, staleReminder } from "./nag.ts";
 import { footerText, resultSeverity, startReloadProgress, statusText } from "./report.ts";
 
 /** Minimum gap between direnv watch-list stat passes. */
@@ -75,6 +76,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	let initialLoadDone: Promise<unknown> = Promise.resolve();
 	let initialLoadController: AbortController | undefined;
 	let staleNotifyShown = false;
+	const nags = new StaleNags();
 	let watchesWarnShown = false;
 	let lastCheckAt = 0;
 	let bashOwner: string | null = null;
@@ -103,7 +105,10 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 
 	async function reload(ctx: ExtensionContext, options: LoadOptions = {}) {
 		const result = await env.reload(ctx.cwd, options);
-		if (result.status === "loaded" && env.state === "loaded") staleNotifyShown = false;
+		if (result.status === "loaded" && env.state === "loaded") {
+			staleNotifyShown = false;
+			nags.reset();
+		}
 		if (result.status === "loaded") warnIfWatchesUnavailable(ctx);
 		updateStatus(ctx);
 		if (result.status === "loaded" && env.state === "stale" && !staleNotifyShown) {
@@ -113,13 +118,15 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		return result;
 	}
 
-	function markStale(ctx: ExtensionContext, reason: string): void {
-		if (!env.markStale()) return;
+	/** Marks the environment stale; returns true only on the transition. */
+	function markStale(ctx: ExtensionContext, reason: string): boolean {
+		if (!env.markStale()) return false;
 		updateStatus(ctx);
 		if (!staleNotifyShown) {
 			staleNotifyShown = true;
 			notify(ctx, `direnv: ${reason}; run /direnv reload to pick up the change.`, "info");
 		}
+		return true;
 	}
 
 	function describeChanged(changed: WatchEntry[]): string {
@@ -127,11 +134,27 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	}
 
 	/**
-	 * Single model-visible reminder, attached to the bash or edit result that
-	 * made the environment stale. Callers supply only what changed.
+	 * Nag the model at most once per stale episode. A multi-file edit or a run
+	 * of changed commands would otherwise append the same reminder to every
+	 * result; the next successful reload starts a new episode.
 	 */
-	function staleReminder(reason: string): string {
-		return `[direnv] ${reason} Call direnv_reload before running commands that need the new environment.`;
+	function nagStale(ctx: ExtensionContext, reason: string): string | null {
+		if (!nags.takeChange(markStale(ctx, reason))) return null;
+		return staleReminder(reason);
+	}
+
+	/**
+	 * A command that fails while the environment is stale may simply be running
+	 * against the pre-change shell (a package added but never reloaded). Remind
+	 * once per stale episode so a long task that edited early still gets a
+	 * pointer at the moment it matters.
+	 */
+	function nagFailedWhileStale(): string | null {
+		if (!nags.takeFailure(env.state)) return null;
+		return staleReminder(
+			"This command failed while the direnv environment is stale.",
+			"Call direnv_reload and retry before debugging the failure.",
+		);
 	}
 
 	/**
@@ -144,10 +167,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		if (Date.now() - lastCheckAt < CHECK_INTERVAL_MS) return null;
 		lastCheckAt = Date.now();
 		const changed = env.changedWatches();
-		if (!changed.length) return null;
-		const label = describeChanged(changed);
-		markStale(ctx, `${label} changed`);
-		return label;
+		return changed.length ? describeChanged(changed) : null;
 	}
 
 	function registerTools(ctx: ExtensionContext): void {
@@ -172,11 +192,14 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 				await initialLoadDone.catch(() => undefined);
 				const result = await bashTool.execute(toolCallId, params, signal, onUpdate, toolCtx);
 				const label = detectChanges(toolCtx);
-				if (!label) return result;
-				const text = staleReminder(
-					`${label} changed since the last direnv_reload, so this command ran with the previous environment.`,
-				);
-				return { ...result, content: [...result.content, { type: "text" as const, text }] };
+				const changed = label
+					? nagStale(
+							toolCtx,
+							`${label} changed since the last direnv_reload, so this command ran with the previous environment.`,
+						)
+					: null;
+				const text = changed ?? (result.isError ? nagFailedWhileStale() : null);
+				return text ? { ...result, content: [...result.content, { type: "text" as const, text }] } : result;
 			},
 		});
 
@@ -290,15 +313,10 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		// here (not only on the next bash call) delivers the reminder attached
 		// to the edit result, the earliest point where the agent can act on it.
 		if (!env.isWatchedPath(resolve(ctx.cwd, input.path))) return;
-		markStale(ctx, `${input.path} was modified`);
+		const text = nagStale(ctx, `${input.path} is a file direnv watches, so the environment is now stale.`);
+		if (!text) return;
 		return {
-			content: [
-				...(event.content ?? []),
-				{
-					type: "text" as const,
-					text: staleReminder(`${input.path} is a file direnv watches, so the environment is now stale.`),
-				},
-			],
+			content: [...(event.content ?? []), { type: "text" as const, text }],
 			structuredContent: event.structuredContent,
 		};
 	});
