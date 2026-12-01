@@ -7,8 +7,10 @@ use it without restarting Pi.
 
 ## What it does
 
-- Loads the project's `.envrc` environment when a Pi session starts. The agent's
-  bash tool and `!` / `!!` commands use it.
+- Loads the project's `.envrc` environment when a Pi session starts. Like
+  direnv itself, `.envrc` is discovered by walking up from the session's working
+  directory, and the loaded environment applies to the whole tree rooted at the
+  `.envrc` directory. The agent's bash tool and `!` / `!!` commands use it.
 - Reloads the environment after changes to `.envrc`, `flake.nix`, `flake.lock`,
   or `devshell.toml`; new packages and variables are available right away.
 - Reminds the agent when the environment needs reloading. The agent can reload it

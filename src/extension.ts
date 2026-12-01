@@ -6,12 +6,12 @@ import {
 	type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { existsSync, realpathSync, watch } from "node:fs";
+import { realpathSync, watch } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { SENTINEL_VAR, WATCHED_FILES, type LoadOptions } from "./config.ts";
-import { DirenvEnvironment } from "./environment.ts";
+import { DirenvEnvironment, findEnvrcDir } from "./environment.ts";
 import { footerText, resultSeverity, startReloadProgress, statusText } from "./report.ts";
 
 function canonicalPath(path: string): string {
@@ -109,10 +109,14 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 
 	function startWatchers(ctx: ExtensionContext): void {
 		stopWatchers();
+		// Watch the directory that owns the .envrc (possibly an ancestor of
+		// ctx.cwd), so edits to the actual env files mark the environment stale.
+		const envrcDir = findEnvrcDir(ctx.cwd);
+		if (!envrcDir) return;
 		let debounce: NodeJS.Timeout | undefined;
 		let changedFile = "a watched file";
 		try {
-			const watcher = watch(ctx.cwd, { persistent: false }, (_event, filename) => {
+			const watcher = watch(envrcDir, { persistent: false }, (_event, filename) => {
 				const name = filename?.toString();
 				if (name && !WATCHED_FILES.some((file) => file === name)) return;
 				if (name) changedFile = name;
@@ -218,7 +222,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	}
 
 	pi.on("session_start", (_event, ctx) => {
-		if (!existsSync(resolve(ctx.cwd, ".envrc"))) {
+		if (!findEnvrcDir(ctx.cwd)) {
 			env.state = "disabled";
 			updateStatus(ctx);
 			return;
@@ -261,7 +265,11 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		const input = event.input as { path?: string } | undefined;
 		if (!input?.path) return;
 		const path = resolve(ctx.cwd, input.path);
-		const file = WATCHED_FILES.find((candidate) => resolve(ctx.cwd, candidate) === path);
+		// Watched files may live in the .envrc directory, which can be an
+		// ancestor of ctx.cwd, so match against both bases.
+		const envrcDir = findEnvrcDir(ctx.cwd);
+		const bases = envrcDir && envrcDir !== resolve(ctx.cwd) ? [ctx.cwd, envrcDir] : [ctx.cwd];
+		const file = WATCHED_FILES.find((candidate) => bases.some((base) => resolve(base, candidate) === path));
 		if (!file) return;
 		markStale(ctx, file);
 		return {
@@ -303,11 +311,12 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		handler: async (args, ctx) => {
 			const action = args.trim() || "status";
 			if (action === "allow") {
-				if (!existsSync(resolve(ctx.cwd, ".envrc"))) {
-					notify(ctx, "No .envrc in this project.", "info");
+				const envrcDir = findEnvrcDir(ctx.cwd);
+				if (!envrcDir) {
+					notify(ctx, "No .envrc found from this directory upward.", "info");
 					return;
 				}
-				const result = await pi.exec("direnv", ["allow"], { cwd: ctx.cwd, timeout: 60_000 });
+				const result = await pi.exec("direnv", ["allow"], { cwd: envrcDir, timeout: 60_000 });
 				if (result.code !== 0) {
 					notify(ctx, `direnv allow failed (exit ${result.code}): ${result.stderr.trim()}`, "error");
 					return;
@@ -319,7 +328,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 				return;
 			}
 			if (action === "reload") {
-				if (existsSync(resolve(ctx.cwd, ".envrc"))) activate(ctx);
+				if (findEnvrcDir(ctx.cwd)) activate(ctx);
 				const load = await reload(ctx);
 				notify(ctx, load.summary, resultSeverity(load));
 				return;

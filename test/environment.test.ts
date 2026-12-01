@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { test } from "node:test";
 import { DirenvEnvironment, decodeLaunchDiff, diffEnv, scrubbedEnv } from "../src/environment.ts";
@@ -196,6 +196,62 @@ test("deleting .envrc disables and clears the old overlay", async (t) => {
 	assert.equal((await env.reload(cwd)).status, "disabled");
 	assert.equal(env.active, false);
 	assert.deepEqual(env.apply({ VALUE: "inherited" }, cwd), { VALUE: "inherited" });
+});
+
+test("discovers .envrc in a parent directory and applies it to the whole tree", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "pi-direnv-tree-"));
+	await writeFile(join(root, ".envrc"), "use flake\n");
+	const sub = join(root, "packages", "app");
+	await mkdir(sub, { recursive: true });
+	t.after(() => rm(root, { recursive: true, force: true }));
+
+	let exportedFrom: string | undefined;
+	const env = new DirenvEnvironment({
+		baseEnv: { PATH: "/usr/bin" },
+		exportRunner: async (cwd) => {
+			exportedFrom = cwd;
+			return success({ VALUE: "loaded" });
+		},
+	});
+
+	// Session cwd is the subdirectory; discovery walks up to the root.
+	const result = await env.reload(sub);
+	assert.equal(result.status, "loaded");
+	assert.equal(exportedFrom, root);
+	assert.equal(env.active, true);
+
+	// The environment applies to any cwd inside the .envrc tree.
+	assert.equal(env.apply({}, join(sub, "nested")).VALUE, "loaded");
+	// ...but not outside it.
+	const sibling = dirname(root);
+	assert.equal(env.apply({}, sibling).VALUE, undefined);
+
+	// Removing the parent .envrc disables the integration.
+	await rm(join(root, ".envrc"));
+	assert.equal((await env.reload(sub)).status, "disabled");
+	assert.equal(env.active, false);
+	assert.deepEqual(env.apply({}, sub), {});
+});
+
+test("a nested .envrc takes precedence over the parent", async (t) => {
+	const parent = await mkdtemp(join(tmpdir(), "pi-direnv-nested-"));
+	await writeFile(join(parent, ".envrc"), "use flake\n");
+	const child = join(parent, "sub");
+	await mkdir(child, { recursive: true });
+	await writeFile(join(child, ".envrc"), "use flake\n");
+	t.after(() => rm(parent, { recursive: true, force: true }));
+
+	let exportedFrom: string | undefined;
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: async (cwd) => {
+			exportedFrom = cwd;
+			return success({ NESTED: "yes" });
+		},
+	});
+	await env.reload(child);
+	assert.equal(exportedFrom, child);
+	assert.equal(env.apply({}, child).NESTED, "yes");
 });
 
 test("environment helpers handle malformed diffs and deterministic variable diffs", () => {

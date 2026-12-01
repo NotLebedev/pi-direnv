@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { inflateSync } from "node:zlib";
 import {
 	MAX_REPORTED_COMMANDS,
@@ -51,6 +51,21 @@ export function decodeLaunchDiff(raw: string | undefined): LaunchDiff | null {
 
 function pathEntries(path: string | undefined): string[] {
 	return (path ?? "").split(":").filter(Boolean);
+}
+
+/**
+ * Walk up from `cwd` to the filesystem root and return the nearest directory
+ * containing a `.envrc`, mirroring direnv's own discovery. Returns null when
+ * no `.envrc` is found anywhere up the tree.
+ */
+export function findEnvrcDir(cwd: string): string | null {
+	let dir = resolve(cwd);
+	for (;;) {
+		if (existsSync(join(dir, ".envrc"))) return dir;
+		const parent = dirname(dir);
+		if (parent === dir) return null;
+		dir = parent;
+	}
 }
 
 export function scrubbedEnv(baseEnv: NodeJS.ProcessEnv, diff: LaunchDiff | null): NodeJS.ProcessEnv {
@@ -156,7 +171,12 @@ export class DirenvEnvironment {
 	}
 
 	apply(env: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
-		if (!this.overlay || !cwd || !this.loadedCwd || resolve(cwd) !== resolve(this.loadedCwd)) return env;
+		if (!this.overlay || !cwd || !this.loadedCwd) return env;
+		// The loaded environment covers the whole tree rooted at the .envrc
+		// directory, so apply it to any cwd inside that tree (direnv semantics).
+		const resolvedCwd = resolve(cwd);
+		const root = resolve(this.loadedCwd);
+		if (resolvedCwd !== root && !resolvedCwd.startsWith(root + sep)) return env;
 		const next = { ...env };
 		for (const key of this.removedKeys) delete next[key];
 		Object.assign(next, this.launchRestore, this.overlay);
@@ -195,7 +215,8 @@ export class DirenvEnvironment {
 	}
 
 	private async load(cwd: string, options: LoadOptions): Promise<LoadResult> {
-		if (!existsSync(resolve(cwd, ".envrc"))) {
+		const envrcDir = findEnvrcDir(cwd);
+		if (!envrcDir) {
 			this.state = "disabled";
 			this.lastError = "";
 			this.overlay = null;
@@ -206,7 +227,7 @@ export class DirenvEnvironment {
 		}
 
 		const startRevision = this.changeRevision;
-		const raw = await this.exportRunner(cwd, scrubbedEnv(this.baseEnv, this.launchDiff), options);
+		const raw = await this.exportRunner(envrcDir, scrubbedEnv(this.baseEnv, this.launchDiff), options);
 		if (raw.notFound) return this.failure("error", "direnv not found in PATH");
 		if (raw.aborted) return this.failure("error", "direnv export was cancelled");
 		if (raw.timedOut) return this.failure("error", "direnv export timed out");
@@ -264,7 +285,7 @@ export class DirenvEnvironment {
 		this.overlay = newOverlay;
 		this.removedKeys = removed;
 		this.launchRestore = restore;
-		this.loadedCwd = cwd;
+		this.loadedCwd = envrcDir;
 		this.state = this.changeRevision === startRevision ? "loaded" : "stale";
 		this.lastError = "";
 		const result = this.result("loaded", {
