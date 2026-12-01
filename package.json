@@ -17,6 +17,7 @@
 		"typescript": "^5.9.3"
 	},
 	"pi": {
-		"extensions": ["./direnv.ts"]
+		"extensions": ["./direnv.ts"],
+		"skills": ["./skills"]
 	}
 }

@@ -37,16 +37,14 @@ You need `direnv` on your `PATH`, a `.envrc` in the project root, and an approve
 `.envrc`. Approve it yourself with `direnv allow` (or `/direnv allow` in Pi).
 The extension never approves `.envrc` files automatically.
 
-Optionally add an instruction to your agent prompt or project instructions.
-pi-direnv provides the reload tool, but doesn't decide when the agent should
-change a project's dev shell. For example:
-
-```
-When a project uses a Nix flake, you may update its dev shell if a required tool
-is missing or the user asks for changes to the development environment. After
-editing flake.nix, flake.lock, devshell.toml, or .envrc, call direnv_reload
-before using the updated environment.
-```
+pi-direnv includes a `direnv-dev-shell` skill for tasks that need a missing
+command or require changes to the project's dev shell. It guides the agent to
+make minimal shell changes, call `direnv_reload`, and verify the updated Bash
+environment. It also tells the user when a dev-shell file changes and treats
+task-only package additions as temporary unless they are needed project-wide.
+The skill preserves the explicit `.envrc` approval boundary. Pi can load it
+automatically when relevant; invoke it directly with `/skill:direnv-dev-shell`
+when needed.
 
 ## Quick start
 
