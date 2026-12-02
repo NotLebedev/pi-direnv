@@ -1,6 +1,6 @@
 {
 	"name": "pi-direnv",
-	"version": "0.1.0",
+	"version": "0.2.1",
 	"description": "direnv / nix flake dev shell environment integration for the pi coding agent",
 	"keywords": ["pi", "pi-extension", "direnv", "nix", "flake"],
 	"license": "MIT",
