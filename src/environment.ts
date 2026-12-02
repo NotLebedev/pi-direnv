@@ -29,6 +29,9 @@ const ENV_ALLOWLIST = [
 	"NIX_SSL_CERT_FILE",
 ];
 
+/** nix-direnv sets this marker and re-exports its cached environment when evaluation fails. */
+const NIX_FALLBACK_MARKER = "NIX_DIRENV_DID_FALLBACK";
+
 type Env = Record<string, string>;
 type LaunchDiff = { p: Record<string, unknown>; n: Record<string, unknown> };
 type ExportRunner = (cwd: string, env: NodeJS.ProcessEnv, options?: ExportOptions) => Promise<ExportRaw>;
@@ -76,6 +79,22 @@ export function decodeWatches(raw: string | undefined): WatchEntry[] | null {
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * Extract a short reason from direnv's stderr. Diagnostics carry an `error:`
+ * marker (nix's unprefixed, direnv's prefixed), while chatter (loading, cache
+ * messages, the fallback notice) and caret blocks do not. Prefer diagnostic
+ * lines; otherwise keep the tail so the message is never empty.
+ */
+function stderrDetail(stderrTail: string): string {
+	const lines = stderrTail
+		.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
+		.split("\n")
+		.map((line) => line.trim())
+		.filter(Boolean);
+	const errors = lines.filter((line) => /error:/i.test(line));
+	return (errors.length ? errors.slice(-2) : lines.slice(-3)).join(" ");
 }
 
 function pathEntries(path: string | undefined): string[] {
@@ -297,7 +316,7 @@ export class DirenvEnvironment {
 			return this.failure("blocked", ".envrc needs `direnv allow`");
 		}
 		if (raw.exitCode !== 0) {
-			const detail = raw.stderrTail.trim().split("\n").slice(-3).join(" ").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+			const detail = stderrDetail(raw.stderrTail);
 			return this.failure("error", detail || `direnv exited with ${raw.exitCode ?? "unknown"}`);
 		}
 		if (raw.truncated) return this.failure("error", "`direnv export json` output exceeded 16 MiB");
@@ -310,6 +329,23 @@ export class DirenvEnvironment {
 		}
 		if (!isRecord(parsed)) return this.failure("error", "`direnv export json` returned a non-object");
 
+		// nix-direnv exits 0 and re-exports its cached environment when the dev
+		// shell fails to evaluate. Every nix-direnv release that falls back this
+		// way (>= 3.0.5) exports NIX_DIRENV_DID_FALLBACK=1 from the same branch
+		// that prints its "Falling back" notice, so the exported marker is the
+		// authoritative signal: it survives colouring and wording changes, and
+		// there is no fallback path that prints the notice without the marker.
+		// The payload is the previous environment, never a successful reload.
+		if (parsed[NIX_FALLBACK_MARKER] === "1") {
+			const detail = stderrDetail(raw.stderrTail);
+			return this.failure(
+				"error",
+				detail
+					? `dev shell failed to evaluate: ${detail}`
+					: "dev shell failed to evaluate; nix-direnv fell back to the previous environment",
+			);
+		}
+
 		// direnv's own watch list is the authority on what can make this
 		// environment stale; null means direnv reported none (detection off).
 		this.watches = typeof parsed.DIRENV_WATCHES === "string" ? decodeWatches(parsed.DIRENV_WATCHES) : null;
@@ -319,7 +355,7 @@ export class DirenvEnvironment {
 		const newOverlay: Env = {};
 		const unset = new Set<string>();
 		for (const [key, value] of Object.entries(parsed)) {
-			if (key.startsWith("DIRENV_")) continue;
+			if (key.startsWith("DIRENV_") || key === NIX_FALLBACK_MARKER) continue;
 			if (value === null || value === undefined) unset.add(key);
 			else if (typeof value === "string") newOverlay[key] = value;
 		}

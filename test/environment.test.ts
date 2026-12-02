@@ -360,3 +360,61 @@ test("disables change detection when direnv reports no watch list", async (t) =>
 	assert.deepEqual(env.changedWatches(), []);
 	assert.equal(env.isWatchedPath(join(cwd, ".envrc")), false);
 });
+
+test("treats a nix-direnv fallback marker as a failed reload", async (t) => {
+	const cwd = await makeProject(t);
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: runner([
+			success({ VALUE: "working" }),
+			{
+				exitCode: 0,
+				stdout: JSON.stringify({ VALUE: "working", NIX_DIRENV_DID_FALLBACK: "1" }),
+				stderrTail:
+					"\x1b[0mdirenv: loading ~/proj/.envrc\n" +
+					"\x1b[0mdirenv: using flake\n" +
+					"error: syntax error, unexpected end of file\n" +
+					"       at /tmp/flake.nix:2:1:\n" +
+					"            1| { broken =\n" +
+					"            2|\n" +
+					"             | ^\n" +
+					"\x1b[0mdirenv: nix-direnv: Evaluating current devShell failed. Falling back to previous environment!\n",
+			},
+		]),
+	});
+	await env.reload(cwd);
+	const result = await env.reload(cwd);
+
+	assert.equal(result.status, "error");
+	// The message is nix's diagnostic, not caret art or the fallback notice.
+	assert.equal(result.errorMessage, "dev shell failed to evaluate: error: syntax error, unexpected end of file");
+	assert.equal(env.state, "error");
+	// The cached environment nix-direnv re-exported must not replace the overlay.
+	assert.equal(env.apply({}, cwd).VALUE, "working");
+	assert.equal(env.apply({}, cwd).NIX_DIRENV_DID_FALLBACK, undefined);
+	// Reporting must not claim a successful reload.
+	assert.doesNotMatch(result.summary, /reloaded|loaded \(/);
+	assert.match(result.summary, /still uses the previously loaded environment/);
+});
+
+test("does not report the fallback marker as an added variable", async (t) => {
+	const cwd = await makeProject(t);
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: runner([
+			success({ VALUE: "one", NIX_DIRENV_DID_FALLBACK: "0" }),
+			success({ VALUE: "two" }),
+		]),
+	});
+	const first = await env.reload(cwd);
+	assert.equal(first.status, "loaded");
+	assert.ok(first.variablesAdded.includes("VALUE"));
+	assert.ok(!first.variablesAdded.includes("NIX_DIRENV_DID_FALLBACK"));
+	// A missing marker in the new payload is not reported as a removal either.
+	const second = await env.reload(cwd);
+	assert.equal(second.status, "loaded");
+	assert.deepEqual(second.variablesAdded, []);
+	assert.deepEqual(second.variablesChanged, ["VALUE"]);
+	assert.deepEqual(second.variablesRemoved, []);
+	assert.equal(env.apply({}, cwd).NIX_DIRENV_DID_FALLBACK, undefined);
+});
