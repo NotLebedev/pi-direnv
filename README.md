@@ -1,5 +1,8 @@
 # pi-direnv
 
+[![npm](https://img.shields.io/npm/v/@notlebedev/pi-direnv)](https://www.npmjs.com/package/@notlebedev/pi-direnv)
+[![CI](https://github.com/NotLebedev/pi-direnv/actions/workflows/ci.yml/badge.svg)](https://github.com/NotLebedev/pi-direnv/actions/workflows/ci.yml)
+
 A [pi](https://github.com/earendil-works/pi) extension that loads a project's
 [direnv](https://direnv.net/) environment into Pi's bash tool and keeps it up to
 date as you change your dev shell. Add a package to your Nix flake, reload, and
@@ -22,20 +25,27 @@ use it without restarting Pi.
 
 ## Install
 
-Install for your user (all projects):
+Install the published package for your user (all projects):
 
 ```bash
-pi install git:github.com/NotLebedev/pi-direnv@0.1.0
+pi install npm:@notlebedev/pi-direnv
 ```
 
 To install for the current project instead (requires project trust):
 
 ```bash
-pi install --local git:github.com/NotLebedev/pi-direnv@0.1.0
+pi install --local npm:@notlebedev/pi-direnv
 ```
 
-You can also add `git:github.com/NotLebedev/pi-direnv@0.1.0` to the `packages`
-list in your Pi settings.
+Pin a version with `@0.2.1`, for example
+`npm:@notlebedev/pi-direnv@0.2.1`. You can also add the package to the
+`packages` list in your Pi settings, or install straight from git:
+
+```bash
+pi install git:github.com/NotLebedev/pi-direnv@v0.2.1
+```
+
+See package in [Pi package gallery](https://pi.dev/packages/@notlebedev/pi-direnv).
 
 You need `direnv` on your `PATH`, a `.envrc` in the project root, and an approved
 `.envrc`. Approve it yourself with `direnv allow` (or `/direnv allow` in Pi).

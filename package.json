@@ -1,13 +1,50 @@
 {
-	"name": "pi-direnv",
+	"name": "@notlebedev/pi-direnv",
 	"version": "0.2.1",
 	"description": "direnv / nix flake dev shell environment integration for the pi coding agent",
-	"keywords": ["pi", "pi-extension", "direnv", "nix", "flake"],
+	"keywords": [
+		"pi",
+		"pi-package",
+		"pi-extension",
+		"direnv",
+		"nix",
+		"flake",
+		"dev-shell",
+		"envrc"
+	],
 	"license": "MIT",
+	"author": "NotLebedev <notlebedev@gmail.com>",
+	"homepage": "https://github.com/NotLebedev/pi-direnv#readme",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/NotLebedev/pi-direnv.git"
+	},
+	"bugs": {
+		"url": "https://github.com/NotLebedev/pi-direnv/issues"
+	},
 	"type": "module",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"files": [
+		"direnv.ts",
+		"src",
+		"skills",
+		"README.md",
+		"LICENSE"
+	],
+	"publishConfig": {
+		"access": "public"
+	},
 	"scripts": {
 		"test": "node --experimental-strip-types --test test/*.test.ts",
-		"typecheck": "tsc --noEmit"
+		"typecheck": "tsc --noEmit",
+		"prepublishOnly": "npm test && npm run typecheck"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": "*",
+		"typebox": "*"
 	},
 	"devDependencies": {
 		"@earendil-works/pi-ai": "1.6.0",
