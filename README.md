@@ -86,7 +86,10 @@ pi
 4. The agent can now use the new package in bash, without restarting Pi.
 
 You can also reload manually with `/direnv reload`. If `.envrc` changed, approve
-it first with `/direnv allow`.
+it first with `/direnv allow`. Reload at the start of pi, `/direnv allow` and `/direnv reload` commands can be stopped using `/direnv cancel`. Tool `direnv_reload` called by agent cancels using Esc like any other tool call.
+
+The `direnv_reload` tool times out after 5 minutes by default. The agent can pass an
+optional `timeout` in seconds to shorten or extend that limit.
 
 ## Compatibility
 

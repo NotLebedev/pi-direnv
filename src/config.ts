@@ -31,4 +31,6 @@ export interface LoadResult {
 export interface LoadOptions {
 	signal?: AbortSignal;
 	onStderrLine?: (line: string) => void;
+	/** Timeout for the whole reload call, including queue wait, when set by the tool. */
+	timeoutMs?: number;
 }

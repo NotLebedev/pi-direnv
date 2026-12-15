@@ -1,6 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
 
-const EXPORT_TIMEOUT_MS = 30 * 60 * 1000;
 const TERMINATE_GRACE_MS = 5000;
 const KILL_SETTLE_MS = 1000;
 const MAX_EXPORT_BYTES = 16 * 1024 * 1024;
@@ -20,6 +19,7 @@ export interface ExportRaw {
 export interface ExportOptions {
 	signal?: AbortSignal;
 	onStderrLine?: (line: string) => void;
+	timeoutMs?: number;
 }
 
 /** Signal the whole process group when possible, falling back to the direct child. */
@@ -128,11 +128,12 @@ export function runDirenvExport(
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 
-		timer = setTimeout(() => {
-			timedOut = true;
-			terminate();
-		}, EXPORT_TIMEOUT_MS);
-
+		if (options.timeoutMs !== undefined) {
+			timer = setTimeout(() => {
+				timedOut = true;
+				terminate();
+			}, options.timeoutMs);
+		}
 		child.stdout?.on("data", (chunk: Buffer) => {
 			if (settled) return;
 			const remaining = MAX_EXPORT_BYTES - stdoutBytes;

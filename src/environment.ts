@@ -36,6 +36,15 @@ type Env = Record<string, string>;
 type LaunchDiff = { p: Record<string, unknown>; n: Record<string, unknown> };
 type ExportRunner = (cwd: string, env: NodeJS.ProcessEnv, options?: ExportOptions) => Promise<ExportRaw>;
 
+function formatTimeout(timeoutMs: number): string {
+	const seconds = timeoutMs / 1000;
+	if (Number.isInteger(seconds) && seconds >= 60 && seconds % 60 === 0) {
+		const minutes = seconds / 60;
+		return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+	}
+	return `${seconds} second${seconds === 1 ? "" : "s"}`;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -264,28 +273,52 @@ export class DirenvEnvironment {
 	}
 
 	reload(cwd: string, options: LoadOptions = {}): Promise<LoadResult> {
-		const { signal } = options;
-		if (signal?.aborted) return Promise.resolve(this.cancelledResult());
+		const externalSignal = options.signal;
+		if (externalSignal?.aborted) return Promise.resolve(this.cancelledResult());
+
+		const timeoutMs = options.timeoutMs;
+		let timedOutMs: number | undefined;
+		let timeoutController: AbortController | undefined;
+		let timeout: NodeJS.Timeout | undefined;
+		let signal = externalSignal;
+		if (timeoutMs !== undefined) {
+			timeoutController = new AbortController();
+			signal = externalSignal
+				? AbortSignal.any([externalSignal, timeoutController.signal])
+				: timeoutController.signal;
+			timeout = setTimeout(() => {
+				timedOutMs = timeoutMs;
+				timeoutController?.abort();
+			}, timeoutMs);
+		}
 
 		let started = false;
-		const run = this.reloadChain.then(() => {
-			if (signal?.aborted) return this.cancelledResult();
+		const run = this.reloadChain.then(async () => {
+			if (signal?.aborted) return timedOutMs !== undefined ? this.timedOutResult(timedOutMs) : this.cancelledResult();
 			started = true;
-			return this.load(cwd, options);
+			const result = await this.load(cwd, { ...options, signal });
+			if (timedOutMs !== undefined && result.errorMessage === "direnv export was cancelled") {
+				return this.failure("error", this.timeoutMessage(timedOutMs));
+			}
+			return result;
 		});
 		this.reloadChain = run.catch(() => undefined);
 		if (!signal) return run;
 
+		const activeSignal = signal;
 		return new Promise<LoadResult>((resolve, reject) => {
 			let settled = false;
-			const cleanup = () => signal.removeEventListener("abort", onAbort);
+			const cleanup = () => {
+				if (timeout) clearTimeout(timeout);
+				activeSignal.removeEventListener("abort", onAbort);
+			};
 			const onAbort = () => {
 				if (started || settled) return;
 				settled = true;
 				cleanup();
-				resolve(this.cancelledResult());
+				resolve(timedOutMs !== undefined ? this.timedOutResult(timedOutMs) : this.cancelledResult());
 			};
-			signal.addEventListener("abort", onAbort, { once: true });
+			activeSignal.addEventListener("abort", onAbort, { once: true });
 			run.then(
 				(result) => {
 					if (settled) return;
@@ -328,6 +361,12 @@ export class DirenvEnvironment {
 		return this.result(status, { errorMessage });
 	}
 
+	private timeoutMessage(timeoutMs: number): string {
+		return `direnv export timed out after ${formatTimeout(timeoutMs)}`;
+	}
+	private timedOutResult(timeoutMs: number): LoadResult {
+		return this.result("error", { errorMessage: this.timeoutMessage(timeoutMs) });
+	}
 	private cancelledResult(): LoadResult {
 		return this.result("error", { errorMessage: "direnv export was cancelled" });
 	}
@@ -345,7 +384,10 @@ export class DirenvEnvironment {
 		}
 
 		const startRevision = this.changeRevision;
-		const raw = await this.exportRunner(envrcDir, scrubbedEnv(this.baseEnv, this.launchDiff), options);
+		const raw = await this.exportRunner(envrcDir, scrubbedEnv(this.baseEnv, this.launchDiff), {
+			signal: options.signal,
+			onStderrLine: options.onStderrLine,
+		});
 		if (raw.notFound) return this.failure("error", "direnv not found in PATH");
 		if (raw.aborted) return this.failure("error", "direnv export was cancelled");
 		if (raw.timedOut) return this.failure("error", "direnv export timed out");

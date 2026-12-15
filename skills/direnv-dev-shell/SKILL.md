@@ -17,7 +17,7 @@ Use this workflow when a command needed for the task is missing, or when the use
 
 ## Reload and verify
 
-After changing anything that influences the dev shell (`.envrc`, flake inputs, or any other file direnv tracks), call the current Pi session's `direnv_reload` tool. Treat the change as unverified until then.
+After changing anything that influences the dev shell (`.envrc`, flake inputs, or any other file direnv tracks), call the current Pi session's `direnv_reload` tool. Treat the change as unverified until then. The tool times out after 5 minutes by default, which is enough for most changes. Increase `timeout` only when you expect a build that genuinely needs longer; do not raise it just to add packages that should come from a binary cache. Network problems or build mistakes can otherwise leave the call hanging for a long time.
 
 Verify with this session's Bash: `command -v <command>` plus a version or help check, and print expected variables without exposing secrets. A blocked or failed reload does not make new tools available — do not report success based only on the file edit.
 

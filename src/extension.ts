@@ -17,6 +17,20 @@ import { footerText, resultSeverity, startReloadProgress, statusText } from "./r
 
 /** Minimum gap between direnv watch-list stat passes. */
 const CHECK_INTERVAL_MS = 500;
+const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function resolveTimeoutMs(timeout: number | undefined): number {
+	if (timeout === undefined) return DEFAULT_TIMEOUT_MS;
+	if (!Number.isFinite(timeout) || timeout <= 0) {
+		throw new Error("Invalid timeout: must be a finite number of seconds");
+	}
+	const timeoutMs = timeout * 1000;
+	if (timeoutMs > MAX_TIMEOUT_MS) {
+		throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_MS / 1000} seconds`);
+	}
+	return timeoutMs;
+}
 
 function canonicalPath(path: string): string {
 	try {
@@ -210,7 +224,13 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 			promptGuidelines: [
 				"Use direnv_reload after the files direnv watches changed (`.envrc`, flake files, watch_file/watch_dir targets), and before running commands that need packages from the updated flake.",
 			],
-			parameters: Type.Object({}),
+			parameters: Type.Object({
+				timeout: Type.Optional(
+					Type.Number({
+						description: `Timeout in seconds (optional, default ${DEFAULT_TIMEOUT_MS / 1000})`,
+					}),
+				),
+			}),
 			outputSchema: Type.Object({
 				status: StringEnum(["loaded", "blocked", "error", "disabled"]),
 				variables_added: Type.Array(Type.String()),
@@ -220,12 +240,14 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 				new_commands: Type.Array(Type.String()),
 				env_applied: Type.Optional(Type.Boolean()),
 			}),
-			async execute(_toolCallId, _params, toolSignal, onUpdate, toolCtx) {
+			async execute(_toolCallId, params, toolSignal, onUpdate, toolCtx) {
+				const timeoutMs = resolveTimeoutMs(params.timeout);
 				const signal = withSessionSignal(toolSignal);
 				const progress = startReloadProgress(onUpdate);
 				try {
 					const result = await reload(toolCtx, {
 						signal,
+						timeoutMs,
 						onStderrLine: (line) => progress.update(line),
 					});
 					let envApplied: boolean | undefined;

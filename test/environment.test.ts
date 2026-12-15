@@ -509,3 +509,64 @@ test("aborting an active reload reports cancellation and keeps the loaded enviro
 	assert.equal(env.lastError, "direnv export was cancelled");
 	assert.equal(env.apply({}, cwd).VALUE, "first");
 });
+
+test("times out an active reload and preserves the loaded environment", async (t) => {
+	const cwd = await makeProject(t);
+	let calls = 0;
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: async (_cwd, _env, options) => {
+			calls++;
+			if (calls === 1) return success({ VALUE: "first" });
+			await new Promise<void>((resolve) => {
+				if (options?.signal?.aborted) resolve();
+				else options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+			});
+			return { exitCode: null, stdout: "", stderrTail: "", aborted: true };
+		},
+	});
+	assert.equal((await env.reload(cwd)).status, "loaded");
+	const result = await env.reload(cwd, { timeoutMs: 20 });
+	assert.equal(result.status, "error");
+	assert.equal(result.errorMessage, "direnv export timed out after 0.02 seconds");
+	assert.equal(env.state, "error");
+	assert.equal(env.lastError, result.errorMessage);
+	assert.equal(env.apply({}, cwd).VALUE, "first");
+});
+
+test("times out a queued reload promptly without running it", async (t) => {
+	const cwd = await makeProject(t);
+	let releaseFirst!: () => void;
+	const firstPending = new Promise<void>((resolve) => {
+		releaseFirst = resolve;
+	});
+	let markFirstStarted!: () => void;
+	const firstStarted = new Promise<void>((resolve) => {
+		markFirstStarted = resolve;
+	});
+	let calls = 0;
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: async () => {
+			calls++;
+			if (calls === 1) {
+				markFirstStarted();
+				await firstPending;
+				return success({ VALUE: "first" });
+			}
+			return success({ VALUE: "second" });
+		},
+	});
+	const first = env.reload(cwd);
+	await firstStarted;
+	const started = Date.now();
+	const timedOut = await env.reload(cwd, { timeoutMs: 20 });
+	assert.ok(Date.now() - started < 1000, "queued timeout should settle promptly");
+	assert.equal(timedOut.status, "error");
+	assert.equal(timedOut.errorMessage, "direnv export timed out after 0.02 seconds");
+	releaseFirst();
+	assert.equal((await first).status, "loaded");
+	assert.equal(env.state, "loaded");
+	assert.equal(env.apply({}, cwd).VALUE, "first");
+	assert.equal(calls, 1);
+});
