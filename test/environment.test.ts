@@ -418,3 +418,94 @@ test("does not report the fallback marker as an added variable", async (t) => {
 	assert.deepEqual(second.variablesRemoved, []);
 	assert.equal(env.apply({}, cwd).NIX_DIRENV_DID_FALLBACK, undefined);
 });
+
+test("does not run an already-aborted reload or mutate environment state", async (t) => {
+	const cwd = await makeProject(t);
+	let calls = 0;
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: async () => {
+			calls++;
+			return success({ VALUE: "loaded" });
+		},
+	});
+	const controller = new AbortController();
+	controller.abort();
+	const result = await env.reload(cwd, { signal: controller.signal });
+	assert.equal(result.status, "error");
+	assert.equal(result.errorMessage, "direnv export was cancelled");
+	assert.equal(calls, 0);
+	assert.equal(env.state, "disabled");
+});
+
+test("aborting a queued reload settles promptly without running or mutating state", async (t) => {
+	const cwd = await makeProject(t);
+	let releaseFirst!: () => void;
+	const firstPending = new Promise<void>((resolve) => {
+		releaseFirst = resolve;
+	});
+	let markFirstStarted!: () => void;
+	const firstStarted = new Promise<void>((resolve) => {
+		markFirstStarted = resolve;
+	});
+	let calls = 0;
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: async () => {
+			calls++;
+			if (calls === 1) {
+				markFirstStarted();
+				await firstPending;
+				return success({ VALUE: "first" });
+			}
+			return success({ VALUE: "second" });
+		},
+	});
+	const first = env.reload(cwd);
+	await firstStarted;
+	const controller = new AbortController();
+	const second = env.reload(cwd, { signal: controller.signal });
+	const started = Date.now();
+	controller.abort();
+	const cancelled = await second;
+	assert.ok(Date.now() - started < 1000, "queued abort should settle promptly");
+	assert.equal(cancelled.status, "error");
+	assert.equal(cancelled.errorMessage, "direnv export was cancelled");
+	assert.equal(env.state, "disabled");
+	releaseFirst();
+	assert.equal((await first).status, "loaded");
+	assert.equal(env.state, "loaded");
+	assert.equal(env.apply({}, cwd).VALUE, "first");
+	assert.equal(calls, 1);
+});
+
+test("aborting an active reload reports cancellation and keeps the loaded environment", async (t) => {
+	const cwd = await makeProject(t);
+	let calls = 0;
+	let markStarted!: () => void;
+	const started = new Promise<void>((resolve) => {
+		markStarted = resolve;
+	});
+	const env = new DirenvEnvironment({
+		baseEnv: {},
+		exportRunner: async (_cwd, _env, options) => {
+			calls++;
+			if (calls === 1) return success({ VALUE: "first" });
+			markStarted();
+			await new Promise<void>((resolve) => {
+				options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+			});
+			return { exitCode: null, stdout: "", stderrTail: "", aborted: true };
+		},
+	});
+	assert.equal((await env.reload(cwd)).status, "loaded");
+	const controller = new AbortController();
+	const pending = env.reload(cwd, { signal: controller.signal });
+	await started;
+	controller.abort();
+	const result = await pending;
+	assert.equal(result.errorMessage, "direnv export was cancelled");
+	assert.equal(env.state, "error");
+	assert.equal(env.lastError, "direnv export was cancelled");
+	assert.equal(env.apply({}, cwd).VALUE, "first");
+});

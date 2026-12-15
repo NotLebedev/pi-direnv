@@ -264,9 +264,43 @@ export class DirenvEnvironment {
 	}
 
 	reload(cwd: string, options: LoadOptions = {}): Promise<LoadResult> {
-		const run = this.reloadChain.then(() => this.load(cwd, options));
+		const { signal } = options;
+		if (signal?.aborted) return Promise.resolve(this.cancelledResult());
+
+		let started = false;
+		const run = this.reloadChain.then(() => {
+			if (signal?.aborted) return this.cancelledResult();
+			started = true;
+			return this.load(cwd, options);
+		});
 		this.reloadChain = run.catch(() => undefined);
-		return run;
+		if (!signal) return run;
+
+		return new Promise<LoadResult>((resolve, reject) => {
+			let settled = false;
+			const cleanup = () => signal.removeEventListener("abort", onAbort);
+			const onAbort = () => {
+				if (started || settled) return;
+				settled = true;
+				cleanup();
+				resolve(this.cancelledResult());
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+			run.then(
+				(result) => {
+					if (settled) return;
+					settled = true;
+					cleanup();
+					resolve(result);
+				},
+				(error: unknown) => {
+					if (settled) return;
+					settled = true;
+					cleanup();
+					reject(error);
+				},
+			);
+		});
 	}
 
 	private result(status: LoadStatus, extra: Partial<LoadResult> = {}): LoadResult {
@@ -294,6 +328,9 @@ export class DirenvEnvironment {
 		return this.result(status, { errorMessage });
 	}
 
+	private cancelledResult(): LoadResult {
+		return this.result("error", { errorMessage: "direnv export was cancelled" });
+	}
 	private async load(cwd: string, options: LoadOptions): Promise<LoadResult> {
 		const envrcDir = findEnvrcDir(cwd);
 		if (!envrcDir) {

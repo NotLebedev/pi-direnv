@@ -74,13 +74,27 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	let active = true;
 	let toolsRegistered = false;
 	let initialLoadDone: Promise<unknown> = Promise.resolve();
-	let initialLoadController: AbortController | undefined;
+	const userLoads = new Set<AbortController>();
+	const sessionController = new AbortController();
 	let staleNotifyShown = false;
 	const nags = new StaleNags();
 	let watchesWarnShown = false;
 	let lastCheckAt = 0;
 	let bashOwner: string | null = null;
 	let ownerNotifyShown = false;
+
+	function withSessionSignal(signal?: AbortSignal): AbortSignal {
+		return signal ? AbortSignal.any([signal, sessionController.signal]) : sessionController.signal;
+	}
+
+	function startUserLoad(): { signal: AbortSignal; finish: () => void } {
+		const controller = new AbortController();
+		userLoads.add(controller);
+		return {
+			signal: AbortSignal.any([sessionController.signal, controller.signal]),
+			finish: () => userLoads.delete(controller),
+		};
+	}
 
 	function notify(ctx: ExtensionContext, message: string, severity: "info" | "warning" | "error"): void {
 		if (active && ctx.hasUI) ctx.ui.notify(message, severity);
@@ -114,6 +128,18 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		if (result.status === "loaded" && env.state === "stale" && !staleNotifyShown) {
 			staleNotifyShown = true;
 			notify(ctx, "direnv: a watched file changed during reload; the environment is still stale.", "info");
+		}
+		return result;
+	}
+
+	async function reloadWithStatus(ctx: ExtensionContext, signal: AbortSignal) {
+		env.state = "loading";
+		updateStatus(ctx);
+		const result = await reload(ctx, { signal });
+		if (result.errorMessage === "direnv export was cancelled") {
+			env.state = "error";
+			env.lastError = result.errorMessage;
+			updateStatus(ctx);
 		}
 		return result;
 	}
@@ -188,7 +214,8 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 				"This project uses direnv (see .envrc, typically `use flake`): the bash tool already runs with the nix flake dev shell environment applied, so dev shell packages are directly callable.",
 				"When the dev-shell inputs change (the files direnv watches: .envrc, flake files, and anything added with watch_file/watch_dir), call direnv_reload before running commands that depend on the change; the bash tool keeps using the old environment until then.",
 			],
-			async execute(toolCallId, params, signal, onUpdate, toolCtx) {
+			async execute(toolCallId, params, toolSignal, onUpdate, toolCtx) {
+				const signal = withSessionSignal(toolSignal);
 				await initialLoadDone.catch(() => undefined);
 				const result = await bashTool.execute(toolCallId, params, signal, onUpdate, toolCtx);
 				const label = detectChanges(toolCtx);
@@ -222,7 +249,8 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 				new_commands: Type.Array(Type.String()),
 				env_applied: Type.Optional(Type.Boolean()),
 			}),
-			async execute(_toolCallId, _params, signal, onUpdate, toolCtx) {
+			async execute(_toolCallId, _params, toolSignal, onUpdate, toolCtx) {
+				const signal = withSessionSignal(toolSignal);
 				const progress = startReloadProgress(onUpdate);
 				try {
 					const result = await reload(toolCtx, {
@@ -273,17 +301,20 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 			return;
 		}
 		activate(ctx);
-		env.state = "loading";
-		updateStatus(ctx);
-		initialLoadController = new AbortController();
-		initialLoadDone = reload(ctx, { signal: initialLoadController.signal }).then((result) => {
-			if (result.status === "blocked") {
-				notify(ctx, "direnv: .envrc is blocked — run `direnv allow` (or /direnv allow)", "warning");
-			} else if (result.status === "error") {
-				notify(ctx, `direnv: ${result.errorMessage ?? "load failed"}`, "error");
-			}
-			return result;
-		});
+		const task = startUserLoad();
+		const pendingLoad = reloadWithStatus(ctx, task.signal)
+			.then((result) => {
+				if (result.errorMessage === "direnv export was cancelled") {
+					notify(ctx, "direnv: initial load cancelled.", "info");
+				} else if (result.status === "blocked") {
+					notify(ctx, "direnv: .envrc is blocked — run `direnv allow` (or /direnv allow)", "warning");
+				} else if (result.status === "error") {
+					notify(ctx, `direnv: ${result.errorMessage ?? "load failed"}`, "error");
+				}
+				return result;
+			})
+			.finally(task.finish);
+		initialLoadDone = pendingLoad;
 		initialLoadDone.then(() => {
 			bashOwner = detectBashOwner(pi, ownPath);
 			updateStatus(ctx);
@@ -301,7 +332,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 
 	pi.on("session_shutdown", () => {
 		active = false;
-		initialLoadController?.abort();
+		sessionController.abort();
 	});
 
 	pi.on("tool_result", (event, ctx) => {
@@ -335,9 +366,9 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	});
 
 	pi.registerCommand("direnv", {
-		description: "direnv integration: status (default), reload, or allow",
+		description: "direnv integration: status (default), reload, cancel, or allow",
 		getArgumentCompletions: (prefix: string) => {
-			const items = ["reload", "allow", "status"]
+			const items = ["reload", "cancel", "allow", "status"]
 				.filter((option) => option.startsWith(prefix))
 				.map((option) => ({ value: option, label: option }));
 			return items.length ? items : null;
@@ -350,25 +381,60 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 					notify(ctx, "No .envrc found from this directory upward.", "info");
 					return;
 				}
-				const result = await pi.exec("direnv", ["allow"], { cwd: envrcDir, timeout: 60_000 });
-				if (result.code !== 0) {
-					notify(ctx, `direnv allow failed (exit ${result.code}): ${result.stderr.trim()}`, "error");
-					return;
-				}
-				notify(ctx, "direnv: .envrc approved. Reloading environment…", "info");
-				activate(ctx);
-				const load = await reload(ctx);
-				notify(ctx, load.summary, resultSeverity(load));
+				const task = startUserLoad();
+				void (async () => {
+					try {
+						const result = await pi.exec("direnv", ["allow"], {
+							cwd: envrcDir,
+							timeout: 60_000,
+							signal: task.signal,
+						});
+						if (task.signal.aborted) {
+							notify(ctx, "direnv: allow cancelled.", "info");
+							return;
+						}
+						if (result.code !== 0) {
+							notify(ctx, `direnv allow failed (exit ${result.code}): ${result.stderr.trim()}`, "error");
+							return;
+						}
+						notify(ctx, "direnv: .envrc approved. Reloading environment…", "info");
+						activate(ctx);
+						const load = await reloadWithStatus(ctx, task.signal);
+						if (load.status === "error" && load.errorMessage === "direnv export was cancelled") {
+							notify(ctx, "direnv: reload cancelled.", "info");
+							return;
+						}
+						notify(ctx, load.summary, resultSeverity(load));
+					} finally {
+						task.finish();
+					}
+				})();
 				return;
 			}
 			if (action === "reload") {
 				if (findEnvrcDir(ctx.cwd)) activate(ctx);
-				const load = await reload(ctx);
-				notify(ctx, load.summary, resultSeverity(load));
+				const task = startUserLoad();
+				void reloadWithStatus(ctx, task.signal)
+					.then((load) => {
+						if (load.status === "error" && load.errorMessage === "direnv export was cancelled") {
+							notify(ctx, "direnv: reload cancelled.", "info");
+							return;
+						}
+						notify(ctx, load.summary, resultSeverity(load));
+					})
+					.finally(task.finish);
+				return;
+			}
+			if (action === "cancel") {
+				if (userLoads.size === 0) {
+					notify(ctx, "direnv: nothing to cancel.", "info");
+					return;
+				}
+				for (const controller of userLoads) controller.abort();
 				return;
 			}
 			if (action !== "status") {
-				notify(ctx, "Usage: /direnv [status|reload|allow]", "warning");
+				notify(ctx, "Usage: /direnv [status|reload|cancel|allow]", "warning");
 				return;
 			}
 			notify(ctx, statusText(env.state, env.varCount, env.lastError), "info");
