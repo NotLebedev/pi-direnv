@@ -73,6 +73,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	const localBash = createLocalBashOperations();
 	let active = true;
 	let toolsRegistered = false;
+	let reloadToolRegistered = false;
 	let initialLoadDone: Promise<unknown> = Promise.resolve();
 	const userLoads = new Set<AbortController>();
 	const sessionController = new AbortController();
@@ -196,39 +197,9 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		return changed.length ? describeChanged(changed) : null;
 	}
 
-	function registerTools(ctx: ExtensionContext): void {
-		if (toolsRegistered) return;
-		toolsRegistered = true;
-
-		const bashTool = createBashToolDefinition(ctx.cwd, {
-			spawnHook: ({ command, cwd, env: spawnEnv }) => ({
-				command,
-				cwd,
-				env: env.apply(spawnEnv, cwd),
-			}),
-		});
-		pi.registerTool({
-			...bashTool,
-			promptGuidelines: [
-				...(bashTool.promptGuidelines ?? []),
-				"This project uses direnv (see .envrc, typically `use flake`): the bash tool already runs with the nix flake dev shell environment applied, so dev shell packages are directly callable.",
-				"When the dev-shell inputs change (the files direnv watches: .envrc, flake files, and anything added with watch_file/watch_dir), call direnv_reload before running commands that depend on the change; the bash tool keeps using the old environment until then.",
-			],
-			async execute(toolCallId, params, toolSignal, onUpdate, toolCtx) {
-				const signal = withSessionSignal(toolSignal);
-				await initialLoadDone.catch(() => undefined);
-				const result = await bashTool.execute(toolCallId, params, signal, onUpdate, toolCtx);
-				const label = detectChanges(toolCtx);
-				const changed = label
-					? nagStale(
-							toolCtx,
-							`${label} changed since the last direnv_reload, so this command ran with the previous environment.`,
-						)
-					: null;
-				const text = changed ?? (result.isError ? nagFailedWhileStale() : null);
-				return text ? { ...result, content: [...result.content, { type: "text" as const, text }] } : result;
-			},
-		});
+	function registerReloadTool(): void {
+		if (reloadToolRegistered) return;
+		reloadToolRegistered = true;
 
 		pi.registerTool({
 			name: "direnv_reload",
@@ -289,6 +260,44 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 			},
 		});
 	}
+
+	function registerTools(ctx: ExtensionContext): void {
+		registerReloadTool();
+		if (toolsRegistered) return;
+		toolsRegistered = true;
+
+		const bashTool = createBashToolDefinition(ctx.cwd, {
+			spawnHook: ({ command, cwd, env: spawnEnv }) => ({
+				command,
+				cwd,
+				env: env.apply(spawnEnv, cwd),
+			}),
+		});
+		pi.registerTool({
+			...bashTool,
+			promptGuidelines: [
+				...(bashTool.promptGuidelines ?? []),
+				"This project uses direnv (see .envrc, typically `use flake`): the bash tool already runs with the nix flake dev shell environment applied, so dev shell packages are directly callable.",
+				"When the dev-shell inputs change (the files direnv watches: .envrc, flake files, and anything added with watch_file/watch_dir), call direnv_reload before running commands that depend on the change; the bash tool keeps using the old environment until then.",
+			],
+			async execute(toolCallId, params, toolSignal, onUpdate, toolCtx) {
+				const signal = withSessionSignal(toolSignal);
+				await initialLoadDone.catch(() => undefined);
+				const result = await bashTool.execute(toolCallId, params, signal, onUpdate, toolCtx);
+				const label = detectChanges(toolCtx);
+				const changed = label
+					? nagStale(
+							toolCtx,
+							`${label} changed since the last direnv_reload, so this command ran with the previous environment.`,
+						)
+					: null;
+				const text = changed ?? (result.isError ? nagFailedWhileStale() : null);
+				return text ? { ...result, content: [...result.content, { type: "text" as const, text }] } : result;
+			},
+		});
+	}
+
+	registerReloadTool();
 
 	function activate(ctx: ExtensionContext): void {
 		registerTools(ctx);
