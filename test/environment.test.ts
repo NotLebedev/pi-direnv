@@ -438,45 +438,39 @@ test("does not run an already-aborted reload or mutate environment state", async
 	assert.equal(env.state, "disabled");
 });
 
-test("aborting a queued reload settles promptly without running or mutating state", async (t) => {
+test("a newer reload supersedes the active reload and applies the latest result", async (t) => {
 	const cwd = await makeProject(t);
-	let releaseFirst!: () => void;
-	const firstPending = new Promise<void>((resolve) => {
-		releaseFirst = resolve;
-	});
+	let calls = 0;
 	let markFirstStarted!: () => void;
 	const firstStarted = new Promise<void>((resolve) => {
 		markFirstStarted = resolve;
 	});
-	let calls = 0;
 	const env = new DirenvEnvironment({
 		baseEnv: {},
-		exportRunner: async () => {
+		exportRunner: async (_cwd, _env, options) => {
 			calls++;
 			if (calls === 1) {
 				markFirstStarted();
-				await firstPending;
-				return success({ VALUE: "first" });
+				await new Promise<void>((resolve) => {
+					if (options?.signal?.aborted) resolve();
+					else options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return { exitCode: null, stdout: "", stderrTail: "", aborted: true };
 			}
-			return success({ VALUE: "second" });
+			return success({ VALUE: "latest" });
 		},
 	});
+
 	const first = env.reload(cwd);
 	await firstStarted;
-	const controller = new AbortController();
-	const second = env.reload(cwd, { signal: controller.signal });
-	const started = Date.now();
-	controller.abort();
-	const cancelled = await second;
-	assert.ok(Date.now() - started < 1000, "queued abort should settle promptly");
-	assert.equal(cancelled.status, "error");
-	assert.equal(cancelled.errorMessage, "direnv export was cancelled");
-	assert.equal(env.state, "disabled");
-	releaseFirst();
-	assert.equal((await first).status, "loaded");
+	const second = await env.reload(cwd, { timeoutMs: 1000 });
+	assert.equal(second.status, "loaded");
 	assert.equal(env.state, "loaded");
-	assert.equal(env.apply({}, cwd).VALUE, "first");
-	assert.equal(calls, 1);
+	assert.equal(env.apply({}, cwd).VALUE, "latest");
+	const firstResult = await first;
+	assert.equal(firstResult.status, "error");
+	assert.equal(firstResult.errorMessage, "direnv export was cancelled");
+	assert.equal(calls, 2);
 });
 
 test("aborting an active reload reports cancellation and keeps the loaded environment", async (t) => {
@@ -534,7 +528,7 @@ test("times out an active reload and preserves the loaded environment", async (t
 	assert.equal(env.apply({}, cwd).VALUE, "first");
 });
 
-test("times out a queued reload promptly without running it", async (t) => {
+test("a newer reload replaces a pending reload without running it", async (t) => {
 	const cwd = await makeProject(t);
 	let releaseFirst!: () => void;
 	const firstPending = new Promise<void>((resolve) => {
@@ -547,26 +541,36 @@ test("times out a queued reload promptly without running it", async (t) => {
 	let calls = 0;
 	const env = new DirenvEnvironment({
 		baseEnv: {},
-		exportRunner: async () => {
+		exportRunner: async (_cwd, _env, options) => {
 			calls++;
 			if (calls === 1) {
 				markFirstStarted();
-				await firstPending;
-				return success({ VALUE: "first" });
+				await new Promise<void>((resolve) => {
+					const finish = () => firstPending.then(resolve);
+					if (options?.signal?.aborted) finish();
+					else options?.signal?.addEventListener("abort", finish, { once: true });
+				});
+				return { exitCode: null, stdout: "", stderrTail: "", aborted: true };
 			}
-			return success({ VALUE: "second" });
+			return success({ VALUE: "latest" });
 		},
 	});
+
 	const first = env.reload(cwd);
 	await firstStarted;
-	const started = Date.now();
-	const timedOut = await env.reload(cwd, { timeoutMs: 20 });
-	assert.ok(Date.now() - started < 1000, "queued timeout should settle promptly");
-	assert.equal(timedOut.status, "error");
-	assert.equal(timedOut.errorMessage, "direnv export timed out after 0.02 seconds");
-	releaseFirst();
-	assert.equal((await first).status, "loaded");
-	assert.equal(env.state, "loaded");
-	assert.equal(env.apply({}, cwd).VALUE, "first");
+	const second = env.reload(cwd);
+	const third = env.reload(cwd, { timeoutMs: 1000 });
+	const secondResult = await second;
+	assert.equal(secondResult.status, "error");
+	assert.equal(secondResult.errorMessage, "direnv export was cancelled");
 	assert.equal(calls, 1);
+
+	releaseFirst();
+	const thirdResult = await third;
+	assert.equal(thirdResult.status, "loaded");
+	assert.equal(env.state, "loaded");
+	assert.equal(env.apply({}, cwd).VALUE, "latest");
+	assert.equal(calls, 2);
+	const firstResult = await first;
+	assert.equal(firstResult.errorMessage, "direnv export was cancelled");
 });

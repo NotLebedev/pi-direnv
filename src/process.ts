@@ -13,13 +13,11 @@ export interface ExportRaw {
 	notFound?: boolean;
 	truncated?: boolean;
 	aborted?: boolean;
-	timedOut?: boolean;
 }
 
 export interface ExportOptions {
 	signal?: AbortSignal;
 	onStderrLine?: (line: string) => void;
-	timeoutMs?: number;
 }
 
 /** Signal the whole process group when possible, falling back to the direct child. */
@@ -58,7 +56,7 @@ export function runDirenvExport(
 				env,
 				stdio: ["ignore", "pipe", "pipe"],
 				// Put direnv and its descendants (nix, shells) in one process group
-				// so abort/timeout can terminate the whole tree, not just direnv.
+				// so abort can terminate the whole tree, not just direnv.
 				detached: process.platform !== "win32",
 			});
 		} catch (error) {
@@ -72,10 +70,8 @@ export function runDirenvExport(
 		let stderrTail = "";
 		let stderrBuffer = "";
 		let aborted = false;
-		let timedOut = false;
 		let settled = false;
 		let terminating = false;
-		let timer: NodeJS.Timeout | undefined;
 		let killTimer: NodeJS.Timeout | undefined;
 		let settleTimer: NodeJS.Timeout | undefined;
 
@@ -85,7 +81,6 @@ export function runDirenvExport(
 			stderrTail,
 			truncated,
 			aborted,
-			timedOut,
 		});
 
 		const flushStderrLine = () => {
@@ -97,7 +92,6 @@ export function runDirenvExport(
 		const finish = (result: ExportRaw) => {
 			if (settled) return;
 			settled = true;
-			if (timer) clearTimeout(timer);
 			if (killTimer) clearTimeout(killTimer);
 			if (settleTimer) clearTimeout(settleTimer);
 			options.signal?.removeEventListener("abort", onAbort);
@@ -128,12 +122,6 @@ export function runDirenvExport(
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 
-		if (options.timeoutMs !== undefined) {
-			timer = setTimeout(() => {
-				timedOut = true;
-				terminate();
-			}, options.timeoutMs);
-		}
 		child.stdout?.on("data", (chunk: Buffer) => {
 			if (settled) return;
 			const remaining = MAX_EXPORT_BYTES - stdoutBytes;

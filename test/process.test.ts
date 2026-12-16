@@ -82,15 +82,3 @@ sleep 10
 	assert.ok(elapsed < 7500, `expected SIGKILL to terminate promptly, got ${elapsed}ms`);
 });
 
-test("times out a hanging export when timeoutMs elapses", { timeout: 3000 }, async (t) => {
-	const env = await makeFakeDirenv(
-		t,
-		`
-sleep 10
-`,
-	);
-	const started = Date.now();
-	const result = await runDirenvExport(process.cwd(), env, { timeoutMs: 50 });
-	assert.equal(result.timedOut, true);
-	assert.ok(Date.now() - started < 2000, "timeout should terminate promptly");
-});
