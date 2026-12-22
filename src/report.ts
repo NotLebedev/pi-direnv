@@ -1,5 +1,5 @@
 import type { AgentToolUpdateCallback } from "@earendil-works/pi-coding-agent";
-import { MAX_REPORTED_DIRS, type DirenvState, type LoadResult } from "./config.ts";
+import type { DirenvState, LoadResult } from "./config.ts";
 
 const RELOAD_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const RELOAD_UPDATE_INTERVAL_MS = 100;
@@ -54,38 +54,9 @@ export function buildSummary(result: LoadResult): string {
 		return `direnv reload failed: ${result.errorMessage ?? "unknown error"}${previous}`;
 	}
 
-	const lines = [
-		result.firstLoad
-			? `direnv environment loaded (${result.totalVars} variables).`
-			: `direnv environment reloaded (${result.totalVars} variables).`,
-	];
-	const changes = [
-		result.variablesAdded.length ? `${result.variablesAdded.length} added` : "",
-		result.variablesChanged.length ? `${result.variablesChanged.length} changed` : "",
-		result.variablesRemoved.length ? `${result.variablesRemoved.length} removed` : "",
-	].filter(Boolean);
-	if (!result.firstLoad && changes.length) lines.push(`Variables since last load: ${changes.join(", ")}.`);
-	if (result.variablesAdded.length) {
-		lines.push(`Added variables: ${result.variablesAdded.slice(0, 20).join(", ")}`);
-	}
-	if (result.pathAdded.length) {
-		lines.push(`PATH: ${result.pathAdded.length} new director${result.pathAdded.length === 1 ? "y" : "ies"}:`);
-		for (const dir of result.pathAdded.slice(0, MAX_REPORTED_DIRS)) lines.push(`  ${dir}`);
-		if (result.pathAdded.length > MAX_REPORTED_DIRS) {
-			lines.push(`  ...and ${result.pathAdded.length - MAX_REPORTED_DIRS} more`);
-		}
-	}
-	if (result.pathRemoved.length) {
-		lines.push(`PATH: ${result.pathRemoved.length} directories removed from the environment.`);
-	}
-	if (result.newCommands.length) {
-		lines.push(
-			`New commands available in the bash tool: ${result.newCommands.join(", ")}` +
-				(result.commandsTruncated ? " (list truncated)" : ""),
-		);
-	}
-	lines.push("The bash tool now runs with this environment.");
-	return lines.join("\n");
+	return result.firstLoad
+		? `direnv environment loaded (${result.totalVars} variables).`
+		: `direnv environment reloaded (${result.totalVars} variables).`;
 }
 
 export function footerText(state: DirenvState, varCount: number, lastError: string): string {

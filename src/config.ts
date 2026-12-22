@@ -1,6 +1,5 @@
 export const SENTINEL_VAR = "PI_DIRENV";
 export const MAX_REPORTED_COMMANDS = 40;
-export const MAX_REPORTED_DIRS = 15;
 
 /** One entry of direnv's own watch list (`DIRENV_WATCHES`). */
 export interface WatchEntry {
