@@ -91,7 +91,6 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	let initialLoadDone: Promise<unknown> = Promise.resolve();
 	const userLoads = new Set<AbortController>();
 	const sessionController = new AbortController();
-	let staleNotifyShown = false;
 	const nags = new StaleNags();
 	let watchesWarnShown = false;
 	let lastCheckAt = 0;
@@ -135,15 +134,10 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	async function reload(ctx: ExtensionContext, options: LoadOptions = {}) {
 		const result = await env.reload(ctx.cwd, options);
 		if (result.status === "loaded" && env.state === "loaded") {
-			staleNotifyShown = false;
 			nags.reset();
 		}
 		if (result.status === "loaded") warnIfWatchesUnavailable(ctx);
 		updateStatus(ctx);
-		if (result.status === "loaded" && env.state === "stale" && !staleNotifyShown) {
-			staleNotifyShown = true;
-			notify(ctx, "direnv: a watched file changed during reload; the environment is still stale.", "info");
-		}
 		return result;
 	}
 
@@ -163,10 +157,6 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 	function markStale(ctx: ExtensionContext, reason: string): boolean {
 		if (!env.markStale()) return false;
 		updateStatus(ctx);
-		if (!staleNotifyShown) {
-			staleNotifyShown = true;
-			notify(ctx, `direnv: ${reason}; run /direnv reload to pick up the change.`, "info");
-		}
 		return true;
 	}
 
@@ -335,9 +325,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 		const task = startUserLoad();
 		const pendingLoad = reloadWithStatus(ctx, task.signal)
 			.then((result) => {
-				if (result.errorMessage === "direnv export was cancelled") {
-					notify(ctx, "direnv: initial load cancelled.", "info");
-				} else if (result.status === "blocked") {
+				if (result.status === "blocked") {
 					notify(ctx, "direnv: .envrc is blocked — run `direnv allow` (or /direnv allow)", "warning");
 				} else if (result.status === "error") {
 					notify(ctx, `direnv: ${result.errorMessage ?? "load failed"}`, "error");
@@ -420,22 +408,17 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 							timeout: 60_000,
 							signal: task.signal,
 						});
-						if (task.signal.aborted) {
-							notify(ctx, "direnv: allow cancelled.", "info");
-							return;
-						}
+						if (task.signal.aborted) return;
 						if (result.code !== 0) {
 							notify(ctx, `direnv allow failed (exit ${result.code}): ${result.stderr.trim()}`, "error");
 							return;
 						}
-						notify(ctx, "direnv: .envrc approved. Reloading environment…", "info");
 						activate(ctx);
 						const load = await reloadWithStatus(ctx, task.signal);
-						if (load.status === "error" && load.errorMessage === "direnv export was cancelled") {
-							notify(ctx, "direnv: reload cancelled.", "info");
-							return;
+						if (load.status === "error" && load.errorMessage === "direnv export was cancelled") return;
+						if (load.status === "blocked" || load.status === "error") {
+							notify(ctx, load.summary, resultSeverity(load));
 						}
-						notify(ctx, load.summary, resultSeverity(load));
 					} finally {
 						task.finish();
 					}
@@ -447,20 +430,15 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 				const task = startUserLoad();
 				void reloadWithStatus(ctx, task.signal)
 					.then((load) => {
-						if (load.status === "error" && load.errorMessage === "direnv export was cancelled") {
-							notify(ctx, "direnv: reload cancelled.", "info");
-							return;
+						if (load.status === "error" && load.errorMessage === "direnv export was cancelled") return;
+						if (load.status === "blocked" || load.status === "error") {
+							notify(ctx, load.summary, resultSeverity(load));
 						}
-						notify(ctx, load.summary, resultSeverity(load));
 					})
 					.finally(task.finish);
 				return;
 			}
 			if (action === "cancel") {
-				if (userLoads.size === 0) {
-					notify(ctx, "direnv: nothing to cancel.", "info");
-					return;
-				}
 				for (const controller of userLoads) controller.abort();
 				return;
 			}
