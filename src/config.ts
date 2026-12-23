@@ -1,5 +1,4 @@
 export const SENTINEL_VAR = "PI_DIRENV";
-export const MAX_REPORTED_COMMANDS = 40;
 
 /** One entry of direnv's own watch list (`DIRENV_WATCHES`). */
 export interface WatchEntry {
@@ -14,13 +13,6 @@ export type LoadStatus = "loaded" | "blocked" | "error" | "disabled";
 
 export interface LoadResult {
 	status: LoadStatus;
-	variablesAdded: string[];
-	variablesChanged: string[];
-	variablesRemoved: string[];
-	pathAdded: string[];
-	pathRemoved: string[];
-	newCommands: string[];
-	commandsTruncated: boolean;
 	totalVars: number;
 	firstLoad: boolean;
 	summary: string;

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { test } from "node:test";
-import { DirenvEnvironment, decodeLaunchDiff, decodeWatches, diffEnv, scrubbedEnv } from "../src/environment.ts";
+import { DirenvEnvironment, decodeLaunchDiff, decodeWatches, scrubbedEnv } from "../src/environment.ts";
 import type { ExportRaw } from "../src/process.ts";
 
 async function makeProject(t: { after: (fn: () => unknown) => void }): Promise<string> {
@@ -78,8 +78,6 @@ test("deletes variables removed by a successful reload", async (t) => {
 	});
 	await env.reload(cwd);
 	const result = await env.reload(cwd);
-	assert.deepEqual(result.variablesRemoved, ["OLD"]);
-	assert.deepEqual(result.variablesChanged, ["SHARED"]);
 	const applied = env.apply({ OLD: "inherited", SHARED: "inherited" }, cwd);
 	assert.equal(applied.OLD, undefined);
 	assert.equal(applied.SHARED, "after");
@@ -124,25 +122,6 @@ test("uses the scrubbed PATH when a reload no longer exports PATH", async (t) =>
 	assert.equal(env.apply(baseEnv, cwd).PATH, "/wrapper/bin:/usr/bin");
 });
 
-test("reports only commands absent from the previous PATH", async (t) => {
-	const cwd = await makeProject(t);
-	const oldBin = join(cwd, "old-bin");
-	const newBin = join(cwd, "new-bin");
-	await mkdir(oldBin);
-	await mkdir(newBin);
-	await Promise.all([
-		writeFile(join(oldBin, "existing"), ""),
-		writeFile(join(newBin, "existing"), ""),
-		writeFile(join(newBin, "genuinely-new"), ""),
-	]);
-	const env = new DirenvEnvironment({
-		baseEnv: { PATH: oldBin },
-		exportRunner: runner([success({ PATH: `${oldBin}:${newBin}` })]),
-	});
-	const result = await env.reload(cwd);
-	assert.deepEqual(result.newCommands, ["genuinely-new"]);
-	assert.deepEqual(result.pathAdded, [newBin]);
-});
 
 test("reload swaps packages and variables in one environment update", async (t) => {
 	const cwd = await makeProject(t);
@@ -167,12 +146,6 @@ test("reload swaps packages and variables in one environment update", async (t) 
 	assert.equal(env.apply({}, cwd).PATH, oldBin);
 	const result = await env.reload(cwd);
 
-	assert.deepEqual(result.variablesAdded, ["SAMPLE_3"]);
-	assert.deepEqual(result.variablesChanged, ["PATH", "SAMPLE_2"]);
-	assert.deepEqual(result.variablesRemoved, ["SAMPLE_1"]);
-	assert.deepEqual(result.pathAdded, [newBin]);
-	assert.deepEqual(result.pathRemoved, [oldBin]);
-	assert.deepEqual(result.newCommands, ["hello", "jq"]);
 	assert.deepEqual(env.apply({ SAMPLE_1: "inherited" }, cwd), {
 		PATH: newBin,
 		SAMPLE_2: "updated",
@@ -264,13 +237,8 @@ test("a nested .envrc takes precedence over the parent", async (t) => {
 	assert.equal(env.apply({}, child).NESTED, "yes");
 });
 
-test("environment helpers handle malformed diffs and deterministic variable diffs", () => {
+test("environment helpers handle malformed launch diffs and scrub env", () => {
 	assert.equal(decodeLaunchDiff("not a diff"), null);
-	assert.deepEqual(diffEnv({ SAME: "1", OLD: "1" }, { SAME: "1", NEW: "1" }), {
-		added: ["NEW"],
-		changed: [],
-		removed: ["OLD"],
-	});
 	assert.deepEqual(scrubbedEnv({ HOME: "/home/test", SECRET: "hidden" }, null), { HOME: "/home/test" });
 });
 
@@ -397,7 +365,7 @@ test("treats a nix-direnv fallback marker as a failed reload", async (t) => {
 	assert.match(result.summary, /still uses the previously loaded environment/);
 });
 
-test("does not report the fallback marker as an added variable", async (t) => {
+test("does not apply the fallback marker as a variable", async (t) => {
 	const cwd = await makeProject(t);
 	const env = new DirenvEnvironment({
 		baseEnv: {},
@@ -408,14 +376,9 @@ test("does not report the fallback marker as an added variable", async (t) => {
 	});
 	const first = await env.reload(cwd);
 	assert.equal(first.status, "loaded");
-	assert.ok(first.variablesAdded.includes("VALUE"));
-	assert.ok(!first.variablesAdded.includes("NIX_DIRENV_DID_FALLBACK"));
-	// A missing marker in the new payload is not reported as a removal either.
+	assert.equal(env.apply({}, cwd).NIX_DIRENV_DID_FALLBACK, undefined);
 	const second = await env.reload(cwd);
 	assert.equal(second.status, "loaded");
-	assert.deepEqual(second.variablesAdded, []);
-	assert.deepEqual(second.variablesChanged, ["VALUE"]);
-	assert.deepEqual(second.variablesRemoved, []);
 	assert.equal(env.apply({}, cwd).NIX_DIRENV_DID_FALLBACK, undefined);
 });
 

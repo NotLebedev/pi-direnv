@@ -1,9 +1,7 @@
 import { existsSync, statSync } from "node:fs";
-import { readdir } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { inflateSync } from "node:zlib";
 import {
-	MAX_REPORTED_COMMANDS,
 	SENTINEL_VAR,
 	type DirenvState,
 	type LoadOptions,
@@ -144,48 +142,11 @@ export function scrubbedEnv(baseEnv: NodeJS.ProcessEnv, diff: LaunchDiff | null)
 	return env;
 }
 
-export function diffEnv(oldEnv: Env, newEnv: Env) {
-	const added: string[] = [];
-	const changed: string[] = [];
-	const removed: string[] = [];
-	for (const key of Object.keys(newEnv)) {
-		if (!Object.hasOwn(oldEnv, key)) added.push(key);
-		else if (oldEnv[key] !== newEnv[key]) changed.push(key);
-	}
-	for (const key of Object.keys(oldEnv)) {
-		if (!Object.hasOwn(newEnv, key)) removed.push(key);
-	}
-	return { added: added.sort(), changed: changed.sort(), removed: removed.sort() };
+/** Keys present in the previous overlay but missing from the new one. */
+function removedEnvKeys(oldEnv: Env, newEnv: Env): string[] {
+	return Object.keys(oldEnv).filter((key) => !Object.hasOwn(newEnv, key));
 }
 
-export function diffPaths(oldPath: string | undefined, newPath: string | undefined) {
-	const oldEntries = new Set(pathEntries(oldPath));
-	const newEntries = new Set(pathEntries(newPath));
-	return {
-		added: [...newEntries].filter((dir) => !oldEntries.has(dir)),
-		removed: [...oldEntries].filter((dir) => !newEntries.has(dir)),
-	};
-}
-
-async function commandNames(dirs: string[]): Promise<Set<string>> {
-	const names = new Set<string>();
-	for (const dir of dirs) {
-		try {
-			for (const entry of await readdir(dir)) {
-				if (!entry.startsWith(".")) names.add(entry);
-			}
-		} catch {
-			// PATH may contain missing or unreadable directories.
-		}
-	}
-	return names;
-}
-
-async function discoverNewCommands(oldPath: string | undefined, pathAdded: string[]): Promise<string[]> {
-	if (!pathAdded.length) return [];
-	const [added, existing] = await Promise.all([commandNames(pathAdded), commandNames(pathEntries(oldPath))]);
-	return [...added].filter((name) => !existing.has(name)).sort();
-}
 
 export interface EnvironmentOptions {
 	baseEnv?: NodeJS.ProcessEnv;
@@ -295,13 +256,6 @@ export class DirenvEnvironment {
 	private result(status: LoadStatus, extra: Partial<LoadResult> = {}): LoadResult {
 		const result: LoadResult = {
 			status,
-			variablesAdded: [],
-			variablesChanged: [],
-			variablesRemoved: [],
-			pathAdded: [],
-			pathRemoved: [],
-			newCommands: [],
-			commandsTruncated: false,
 			totalVars: this.varCount,
 			firstLoad: this.overlay === null,
 			summary: "",
@@ -389,14 +343,7 @@ export class DirenvEnvironment {
 		}
 		newOverlay[SENTINEL_VAR] = "1";
 
-		const variables = diffEnv(oldOverlay, newOverlay);
-		// On the first load, compare PATH and commands with the invoking process,
-		// rather than presenting every system PATH entry as newly added.
-		const previousPath = firstLoad ? this.baseEnv.PATH : oldOverlay.PATH;
-		const paths = diffPaths(previousPath, newOverlay.PATH);
-		const allNewCommands = await discoverNewCommands(previousPath, paths.added);
-
-		const removed = new Set([...variables.removed, ...unset]);
+		const removed = new Set([...removedEnvKeys(oldOverlay, newOverlay), ...unset]);
 		const restore: Env = {};
 		if (this.launchDiff) {
 			for (const [key, value] of Object.entries(this.launchDiff.n)) {
@@ -419,13 +366,6 @@ export class DirenvEnvironment {
 		this.state = this.changeRevision === startRevision ? "loaded" : "stale";
 		this.lastError = "";
 		const result = this.result("loaded", {
-			variablesAdded: variables.added,
-			variablesChanged: variables.changed,
-			variablesRemoved: variables.removed,
-			pathAdded: paths.added,
-			pathRemoved: paths.removed,
-			newCommands: allNewCommands.slice(0, MAX_REPORTED_COMMANDS),
-			commandsTruncated: allNewCommands.length > MAX_REPORTED_COMMANDS,
 			totalVars: this.varCount,
 			firstLoad,
 		});

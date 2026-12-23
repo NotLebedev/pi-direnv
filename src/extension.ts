@@ -209,7 +209,7 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 			name: "direnv_reload",
 			label: "Reload direnv",
 			description:
-				"Reload the project's direnv environment by running `direnv export json` (rebuilding the nix flake dev shell if needed) and apply it to the bash tool. Returns changed variables, PATH directories, and commands. Call this after the files direnv watches changed (`.envrc`, flake files, watch_file/watch_dir targets), before commands that rely on the update.",
+				"Reload the project's direnv environment by running `direnv export json` (rebuilding the nix flake dev shell if needed) and apply it to the bash tool. Returns `status` and, when loaded, `env_applied` (`false` means the environment could not be injected into the bash tool because another extension owns it — a harness misconfiguration the user must resolve). Call this after the files direnv watches changed (`.envrc`, flake files, watch_file/watch_dir targets), before commands that rely on the update.",
 			promptSnippet: "Reload the project's direnv/nix dev shell environment after dev-shell input changes",
 			promptGuidelines: [
 				"Use direnv_reload after the files direnv watches changed (`.envrc`, flake files, watch_file/watch_dir targets), and before running commands that need packages from the updated flake.",
@@ -222,13 +222,16 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 				),
 			}),
 			outputSchema: Type.Object({
-				status: StringEnum(["loaded", "blocked", "error", "disabled"]),
-				variables_added: Type.Array(Type.String()),
-				variables_changed: Type.Array(Type.String()),
-				variables_removed: Type.Array(Type.String()),
-				path_added: Type.Array(Type.String()),
-				new_commands: Type.Array(Type.String()),
-				env_applied: Type.Optional(Type.Boolean()),
+				status: StringEnum(["loaded", "blocked", "error", "disabled"], {
+					description:
+						"loaded: environment applied; blocked: `.envrc` needs user approval (`direnv allow`); error: reload failed, previous environment kept; disabled: no `.envrc` found.",
+				}),
+				env_applied: Type.Optional(
+					Type.Boolean({
+						description:
+							"Present when status is `loaded`. `true` if the environment reaches the bash tool; `false` means the harness is misconfigured (another extension owns the bash tool) so commands run without the dev shell — tell the user to resolve the conflict.",
+					}),
+				),
 			}),
 			async execute(_toolCallId, params, toolSignal, onUpdate, toolCtx) {
 				const timeoutMs = resolveTimeoutMs(params.timeout);
@@ -256,11 +259,6 @@ export function registerDirenvExtension(pi: ExtensionAPI, moduleUrl: string): vo
 						content: [{ type: "text", text: result.summary + warning }],
 						structuredContent: {
 							status: result.status,
-							variables_added: result.variablesAdded,
-							variables_changed: result.variablesChanged,
-							variables_removed: result.variablesRemoved,
-							path_added: result.pathAdded,
-							new_commands: result.newCommands,
 							...(envApplied === undefined ? {} : { env_applied: envApplied }),
 						},
 						isError: result.status === "error" || result.status === "blocked",
