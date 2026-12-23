@@ -37,12 +37,12 @@ To install for the current project instead (requires project trust):
 pi install --local npm:@notlebedev/pi-direnv
 ```
 
-Pin a version with `@0.2.1`, for example
-`npm:@notlebedev/pi-direnv@0.2.1`. You can also add the package to the
+Pin a version with `@0.3.0`, for example
+`npm:@notlebedev/pi-direnv@0.3.0`. You can also add the package to the
 `packages` list in your Pi settings, or install straight from git:
 
 ```bash
-pi install git:github.com/NotLebedev/pi-direnv@v0.2.1
+pi install git:github.com/NotLebedev/pi-direnv@v0.3.0
 ```
 
 See package in [Pi package gallery](https://pi.dev/packages/@notlebedev/pi-direnv).

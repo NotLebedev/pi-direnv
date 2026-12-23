@@ -1,6 +1,6 @@
 {
 	"name": "@notlebedev/pi-direnv",
-	"version": "0.2.1",
+	"version": "0.3.0",
 	"description": "direnv / nix flake dev shell environment integration for the pi coding agent",
 	"keywords": [
 		"pi",
@@ -31,6 +31,7 @@
 		"src",
 		"skills",
 		"README.md",
+		"CHANGELOG.md",
 		"LICENSE"
 	],
 	"publishConfig": {
@@ -54,7 +55,11 @@
 		"typescript": "^5.9.3"
 	},
 	"pi": {
-		"extensions": ["./direnv.ts"],
-		"skills": ["./skills"]
+		"extensions": [
+			"./direnv.ts"
+		],
+		"skills": [
+			"./skills"
+		]
 	}
 }
